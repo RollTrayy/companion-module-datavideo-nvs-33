@@ -10,6 +10,7 @@ export type ModuleConfig = {
 
 export type ModuleSecrets = {
 	password?: string
+	apiPassword?: string
 }
 
 export function GetConfigFields(): SomeCompanionConfigField[] {
@@ -21,7 +22,9 @@ export function GetConfigFields(): SomeCompanionConfigField[] {
 			width: 12,
 			value:
 				'Controls a Datavideo NVS-33 over its HTTP JSON API. The factory default address is 192.168.1.60, ' +
-				'username "admin" and password "0000". Leave the password empty to use the factory default.',
+				'username "admin" and password "0000". Leave the password empty to use the factory default. ' +
+				'The API login password is the password of the device API account: some firmware keeps it on the ' +
+				'factory value "000000" even when the web interface password was changed.',
 		},
 		{
 			type: 'textinput',
@@ -52,6 +55,13 @@ export function GetConfigFields(): SomeCompanionConfigField[] {
 			id: 'password',
 			label: 'Password (empty = factory default "0000")',
 			width: 6,
+		},
+		{
+			type: 'secret-text',
+			id: 'apiPassword',
+			label: 'API login password (factory default "000000")',
+			width: 6,
+			default: '000000',
 		},
 		{
 			type: 'number',

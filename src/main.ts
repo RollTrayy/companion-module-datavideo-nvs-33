@@ -5,7 +5,15 @@ import { UpgradeScripts } from './upgrades.js'
 import { UpdateActions, type ActionsSchema } from './actions.js'
 import { UpdateFeedbacks, type FeedbacksSchema } from './feedbacks.js'
 import { UpdatePresets } from './presets.js'
-import { NvsApi, asBoolean, asNumber, asString, type NvsParams, type NvsResponse } from './nvs.js'
+import {
+	NvsApi,
+	RECORD_COMMAND_TIMEOUT_MS,
+	asBoolean,
+	asNumber,
+	asString,
+	type NvsParams,
+	type NvsResponse,
+} from './nvs.js'
 
 export type ModuleSchema = {
 	config: ModuleConfig
@@ -92,6 +100,11 @@ function createDefaultState(): ModuleState {
 	}
 }
 
+function formatGigabytes(value: unknown): string {
+	const megabytes = asNumber(value)
+	return megabytes > 0 ? `${(megabytes / 1024).toFixed(2)} GB` : ''
+}
+
 function partitionValue(data: NvsResponse, field: 'capacity' | 'remain'): string {
 	for (const [key, value] of Object.entries(data)) {
 		const lower = key.toLowerCase()
@@ -111,6 +124,9 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 
 	api: NvsApi
 
+	private recordingCommandInFlight = new Set<number>()
+	private recordingCommandTarget = new Map<number, 0 | 1>()
+	private pendingRecordingStatus = new Map<number, 0 | 1>()
 	private pollTimer: NodeJS.Timeout | undefined
 	private refreshTimer: NodeJS.Timeout | undefined
 	private polling = false
@@ -129,6 +145,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 				port: Number(config?.port) || 80,
 				username: config?.username?.trim() || 'admin',
 				password: this.secrets?.password?.trim() || '0000',
+				apiPassword: this.secrets?.apiPassword?.trim() || '000000',
 				channel: Number(config?.channel) || 0,
 			},
 			(level, message) => this.log(level, message),
@@ -184,6 +201,180 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 
 	updateVariableDefinitions(): void {
 		UpdateVariableDefinitions(this)
+	}
+
+	/**
+	 * Sends a recording command in the background. The device needs 5 to 8 s to answer while it
+	 * finalises the file, which is longer than Companion allows for an action, so the action must
+	 * not wait for it. The state is checked afterwards and the command is sent once more if the
+	 * device did not change state.
+	 *
+	 * Only one command per recorder may run, because the device handles one request at a time and
+	 * times out when several are queued. A surface can fire the same button several times in a
+	 * second (key repeat, duplicated press events), so a press that asks for the state already being
+	 * applied is dropped, while a press asking for the opposite state (a Stop during a Start) is
+	 * kept and applied as soon as the current command finishes.
+	 */
+	async setRecording(record: number, status: 0 | 1): Promise<void> {
+		const label = `Recording ${record}: ${status === 1 ? 'start' : 'stop'}`
+
+		if (this.recordingCommandInFlight.has(record)) {
+			if (this.recordingCommandTarget.get(record) === status) {
+				this.log('info', `${label}: already being applied, press ignored`)
+				return
+			}
+
+			this.pendingRecordingStatus.set(record, status)
+			this.log('info', `${label}: queued until the running command finishes`)
+			return
+		}
+
+		this.recordingCommandInFlight.add(record)
+		this.recordingCommandTarget.set(record, status)
+		// The device web UI always sends OperationMode 2 (Record Only) together with the
+		// record command. Without it the device still records, but its encoding stage is
+		// not switched to record-only and the front REC LED stays white instead of red.
+		const params: NvsParams = {
+			RecordNum: record,
+			EncoderNum: record === 2 ? 1 : 0,
+			Status: status,
+			OperationMode: 2,
+		}
+
+		try {
+			if (await this.isRecordingState(record, status)) {
+				this.log('info', `${label}: the device is already in that state`)
+				return
+			}
+
+			if (status === 1) {
+				// First step of the web UI record sequence: switch the main encoder to
+				// OperationMode 2 (Record Only), keeping every other encoder setting.
+				// This is the step that arms the red REC LED on the front panel.
+				try {
+					await this.ensureRecordOperationMode()
+				} catch (error) {
+					this.log('warn', `${label}: encoder mode switch failed (${error instanceof Error ? error.message : String(error)}), recording anyway`)
+				}
+			}
+
+			for (let attempt = 1; attempt <= 2; attempt += 1) {
+				try {
+					await this.api.call('APPS_SET_RECORD_STATUS', params, RECORD_COMMAND_TIMEOUT_MS)
+				} catch (error) {
+					this.log('error', `${label} failed: ${error instanceof Error ? error.message : String(error)}`)
+				}
+
+				if (await this.waitForRecording(record, status, 4000)) {
+					this.applyRecordingState(record, status)
+					this.log('info', `${label}: done`)
+					return
+				}
+
+				if (attempt === 1) this.log('warn', `${label}: the device did not change state, sending it again`)
+			}
+
+			this.log('error', `${label}: the device kept its previous recording state`)
+		} finally {
+			this.recordingCommandInFlight.delete(record)
+			this.recordingCommandTarget.delete(record)
+			this.refreshSoon()
+
+			const pending = this.pendingRecordingStatus.get(record)
+			if (pending !== undefined) {
+				this.pendingRecordingStatus.delete(record)
+				void this.setRecording(record, pending)
+			}
+		}
+	}
+
+	/** Switches the main encoder to OperationMode 2 (Record Only), like the device web UI does before starting a recording. */
+	private async ensureRecordOperationMode(): Promise<void> {
+		const current = await this.api.call('APPS_GET_ENCODER_PROPERTY', { EncoderNum: 0 })
+
+		// The firmware expects the whole encoder property group in APPS_SET_ENCODER_PROPERTY,
+		// so every value is read back and written unchanged except OperationMode.
+		const keys = [
+			'Framerate',
+			'GOP',
+			'BitRate',
+			'Profile',
+			'Level',
+			'Entropy',
+			'Width',
+			'Height',
+			'AudioBitRate',
+			'ColorRange',
+			'CropX',
+			'CropY',
+			'CropW',
+			'CropH',
+			'VideoSource',
+			'AudioSource',
+			'BitrateMode',
+			'ProfileSetting',
+		]
+		// DoneCheck: 1 is mandatory (measured on the NVS-33): without it the firmware answers
+		// Return 0 instantly but silently ignores OperationMode, so the encoder never switches
+		// to Record Only and the front REC LED stays white. With it the call takes ~2 s and
+		// APPS_GET_OPERATION_MODE confirms the switch. The web UI always sends DoneCheck: 1
+		// for a record start (set_encoder_property(..., 'record_start')).
+		const params: NvsParams = { EncoderNum: 0, OperationMode: 2, DoneCheck: 1 }
+		for (const key of keys) {
+			const value = current[key]
+			if (typeof value === 'number' || typeof value === 'boolean') params[key] = value
+			else if (typeof value === 'string' && value.trim() !== '') params[key] = value.trim()
+		}
+
+		await this.api.call('APPS_SET_ENCODER_PROPERTY', params)
+
+		// Verify the switch really happened: the firmware can answer success without applying it.
+		const mode = await this.api.call('APPS_GET_OPERATION_MODE', {})
+		if (asNumber(mode['OperationMode']) !== 2) {
+			throw new Error(`operation mode is ${asNumber(mode['OperationMode'])}, expected 2 (Record Only)`)
+		}
+	}
+
+	private async isRecordingState(record: number, status: number): Promise<boolean> {
+		try {
+			const current = await this.api.call('APPS_GET_RECORD_STATUS', { RecordNum: record })
+			return asNumber(current['Status']) === status
+		} catch {
+			return false
+		}
+	}
+
+	/** Publishes a state confirmed by the device, so the button colours react without waiting for a poll. */
+	private applyRecordingState(record: number, status: 0 | 1): void {
+		const current = this.state.recording[record]
+		if (!current || current.status === status) return
+
+		current.status = status
+		UpdateVariableValues(this)
+		this.checkFeedbacks('recording_active', 'recording_any')
+	}
+
+	private async waitForRecording(record: number, status: number, timeoutMs: number): Promise<boolean> {
+		const started = Date.now()
+		while (Date.now() - started < timeoutMs) {
+			try {
+				const current = await this.api.call('APPS_GET_RECORD_STATUS', { RecordNum: record })
+				if (asNumber(current['Status']) === status) return true
+			} catch {
+				// The device can be busy for a moment; keep polling.
+			}
+			await new Promise((resolve) => setTimeout(resolve, 500))
+		}
+		return false
+	}
+
+	async toggleRecording(record: number): Promise<void> {
+		try {
+			const current = await this.api.call('APPS_GET_RECORD_STATUS', { RecordNum: record })
+			await this.setRecording(record, asNumber(current['Status']) === 1 ? 0 : 1)
+		} catch (error) {
+			this.log('error', `Recording ${record}: ${error instanceof Error ? error.message : String(error)}`)
+		}
 	}
 
 	/** Queues a refresh shortly after a command, so buttons update quickly without hammering the device. */
@@ -381,11 +572,21 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 				}
 			}
 
-			const disk = await this.readOptional('SYSTEM_GET_DISK_INFO', { DiskNum: 0 })
-			if (disk) {
+			// This firmware reports the recording media through APPS_GET_USB_INFO
+			// (capacities in MB); SYSTEM_GET_DISK_INFO answers with an empty object.
+			const media = await this.readOptional('APPS_GET_USB_INFO')
+			if (media && asNumber(media['Return']) === 1) {
 				this.state.storage = {
-					capacity: partitionValue(disk, 'capacity'),
-					remain: partitionValue(disk, 'remain'),
+					capacity: formatGigabytes(media['TotalCapacity']),
+					remain: formatGigabytes(media['RemainCapacity']),
+				}
+			} else {
+				const disk = await this.readOptional('SYSTEM_GET_DISK_INFO', { DiskNum: 0 })
+				if (disk) {
+					this.state.storage = {
+						capacity: partitionValue(disk, 'capacity'),
+						remain: partitionValue(disk, 'remain'),
+					}
 				}
 			}
 		}

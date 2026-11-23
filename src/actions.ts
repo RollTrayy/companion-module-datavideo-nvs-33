@@ -7,7 +7,6 @@ import {
 	MULTIVIEW_TYPES,
 	PGM_SCALES,
 	PGM_TYPES,
-	RECORD_FILE_TYPES,
 	STREAM_TYPES,
 	VIDEO_SOURCES,
 } from './labels.js'
@@ -44,7 +43,7 @@ export type ActionsSchema = {
 	record_start: { options: { record: number } }
 	record_stop: { options: { record: number } }
 	record_toggle: { options: { record: number } }
-	record_set_property: { options: { record: number; fileName: string; fileType: number; fileLive: number } }
+	record_set_property: { options: { record: number; fileName: string; fileSize: number } }
 	video_source_set: { options: { source: number } }
 	video_source_set_ip_stream: { options: { url: string; protocol: number; account: string; password: string } }
 	video_source_set_picture: { options: { pictureName: string } }
@@ -104,7 +103,18 @@ const pgmTypeChoices = Object.entries(PGM_TYPES).map(([id, label]) => ({ id: Num
 const pgmScaleChoices = Object.entries(PGM_SCALES).map(([id, label]) => ({ id: Number(id), label }))
 const multiviewChoices = Object.entries(MULTIVIEW_TYPES).map(([id, label]) => ({ id: Number(id), label }))
 const profileChoices = Object.entries(ENCODER_PROFILES).map(([id, label]) => ({ id: Number(id), label }))
-const recordFileTypeChoices = Object.entries(RECORD_FILE_TYPES).map(([id, label]) => ({ id: Number(id), label }))
+// Values accepted by the device web UI for the recording split size.
+const recordFileSizeChoices = [
+	{ id: 200, label: '200 MB' },
+	{ id: 500, label: '500 MB' },
+	{ id: 1024, label: '1 GB' },
+	{ id: 2048, label: '2 GB' },
+	{ id: 4096, label: '4 GB' },
+	{ id: 5030, label: '30 minutes' },
+	{ id: 5060, label: '60 minutes' },
+	{ id: 5090, label: '90 minutes' },
+	{ id: 5120, label: '2 hours' },
+]
 const mixerChoices = [
 	{ id: 0, label: 'CH1 embedded' },
 	{ id: 1, label: 'CH2 embedded' },
@@ -152,7 +162,8 @@ const ENCODER_WRITABLE_KEYS = [
 	'ColorRange',
 ]
 
-const RECORD_WRITABLE_KEYS = ['FileName', 'FileSize', 'FileType', 'FileLive', 'LoopRecord']
+// The firmware only accepts these keys in APPS_SET_RECORD_PROPERTY.
+const RECORD_WRITABLE_KEYS = ['FileName', 'FileSize', 'LoopRecord']
 
 const RTSP_WRITABLE_KEYS = ['RtspPort', 'RtspPortHttp', 'RtspAccount', 'RtspPassword', 'RtspStreamName', 'Multicast']
 
@@ -479,50 +490,32 @@ export function UpdateActions(self: ModuleInstance): void {
 		record_start: {
 			name: 'Recording: Start',
 			options: [{ id: 'record', type: 'dropdown', label: 'Recording', choices: recordChoices, default: 1 }],
-			callback: async (event) => {
-				await self.api.call('APPS_SET_RECORD_STATUS', {
-					RecordNum: event.options.record,
-					EncoderNum: event.options.record === 2 ? 1 : 0,
-					Status: 1,
-				})
-				self.refreshSoon()
+			callback: (event) => {
+				// Returns at once: the device takes several seconds to start recording.
+				void self.setRecording(event.options.record, 1)
 			},
 		},
 		record_stop: {
 			name: 'Recording: Stop',
 			options: [{ id: 'record', type: 'dropdown', label: 'Recording', choices: recordChoices, default: 1 }],
-			callback: async (event) => {
-				await self.api.call('APPS_SET_RECORD_STATUS', {
-					RecordNum: event.options.record,
-					EncoderNum: event.options.record === 2 ? 1 : 0,
-					Status: 0,
-				})
-				self.refreshSoon()
+			callback: (event) => {
+				void self.setRecording(event.options.record, 0)
 			},
 		},
 		record_toggle: {
 			name: 'Recording: Toggle',
 			options: [{ id: 'record', type: 'dropdown', label: 'Recording', choices: recordChoices, default: 1 }],
-			callback: async (event) => {
-				const record = event.options.record
-				const current = await self.api.call('APPS_GET_RECORD_STATUS', { RecordNum: record })
-				const isRecording = asNumber(current['Status']) === 1
-				await self.api.call('APPS_SET_RECORD_STATUS', {
-					RecordNum: record,
-					EncoderNum: record === 2 ? 1 : 0,
-					Status: isRecording ? 0 : 1,
-				})
-				self.refreshSoon()
+			callback: (event) => {
+				void self.toggleRecording(event.options.record)
 			},
 		},
 		record_set_property: {
 			name: 'Recording: Set file properties',
-			description: 'Sets the recording file name, container and duration.',
+			description: 'Sets the recording file name and the split size (file size or duration).',
 			options: [
 				{ id: 'record', type: 'dropdown', label: 'Recording', choices: recordChoices, default: 1 },
 				{ id: 'fileName', type: 'textinput', label: 'File name', default: 'NVS33', useVariables: true },
-				{ id: 'fileType', type: 'dropdown', label: 'File type', choices: recordFileTypeChoices, default: 1 },
-				{ id: 'fileLive', type: 'number', label: 'Segment duration (minutes)', default: 30, min: 1, max: 240 },
+				{ id: 'fileSize', type: 'dropdown', label: 'Split size', choices: recordFileSizeChoices, default: 4096 },
 			],
 			callback: async (event) => {
 				await self.api.setWithMerge(
@@ -532,8 +525,7 @@ export function UpdateActions(self: ModuleInstance): void {
 					RECORD_WRITABLE_KEYS,
 					{
 						FileName: event.options.fileName,
-						FileType: event.options.fileType,
-						FileLive: event.options.fileLive,
+						FileSize: event.options.fileSize,
 					},
 				)
 				self.refreshSoon()

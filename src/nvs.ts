@@ -8,7 +8,29 @@ export type NvsResponse = Record<string, unknown>
 export type LogLevel = 'error' | 'warn' | 'info' | 'debug'
 export type LogFn = (level: LogLevel, message: string) => void
 
-const REQUEST_TIMEOUT_MS = 5000
+/** Most commands answer in a few dozen milliseconds, so the default stays short. */
+const DEFAULT_TIMEOUT_MS = 5000
+
+/**
+ * Starting a recording takes several seconds on the NVS-33 (5.8 to 6.8 s measured
+ * on an SD card), so the record commands use a longer timeout.
+ */
+export const RECORD_COMMAND_TIMEOUT_MS = 30000
+
+/** Failure codes of the recording commands, taken from the device web UI. */
+const RECORD_RETURN_ERRORS: Record<number, string> = {
+	[-1]: 'no recording storage mounted',
+	[-2]: 'no free space left on the storage',
+	[-3]: 'the device cannot write the MP4 file',
+	[-4]: 'no input signal',
+	[-5]: 'the recording engine is not running',
+	[-6]: 'record start/stop failed',
+	[-7]: 'unsupported input signal',
+	[-8]: 'unsupported exFAT file system',
+}
+
+/** Only these commands use the error codes above; other functions may reuse the same numbers. */
+const RECORD_COMMANDS = new Set(['APPS_SET_RECORD_STATUS', 'APPS_SET_RECORD_PROPERTY'])
 
 /** The NVS-33 HTTP JSON API always uses this realm in the login digest. */
 const LOGIN_REALM = 'myrealm'
@@ -19,7 +41,10 @@ export interface NvsConnectionDetails {
 	host: string
 	port: number
 	username: string
+	/** Password of the web interface, used for the HTTP basic authentication. */
 	password: string
+	/** Password of the API account, used in the /_devN login token. Defaults to the factory "000000". */
+	apiPassword?: string
 	/** The device answers on /_dev0 ... /_dev3. */
 	channel: number
 }
@@ -89,20 +114,45 @@ export class NvsApi {
 	private async doLogin(): Promise<void> {
 		const username = this.details.username || 'admin'
 		const password = this.details.password || '0000'
-		const digest = md5(`${username}:${LOGIN_REALM}:${password}`)
+		const apiPassword = this.details.apiPassword?.trim() || '000000'
 
-		const response = await this.post({ login: `${username}:${LOGIN_REALM}:${digest}` })
-		const sessid = response['sessid']
-		if (typeof sessid !== 'string' || sessid.length === 0) {
-			const reason = asString(response['_error_'], 'no session id returned')
-			throw new NvsError(`Login rejected by the device (${reason}). Check the username and password.`)
+		// The documented token is user:myrealm:md5(user:myrealm:password), but some NVS-33
+		// firmware only accepts the plain user:password token that the device's own web UI
+		// sends (admin:000000), and keeps the API account on the factory password even after
+		// the web interface password was changed. Each form is tried until one logs in.
+		const tokens: string[] = []
+		const addDigest = (secret: string): void => {
+			const token = `${username}:${LOGIN_REALM}:${md5(`${username}:${LOGIN_REALM}:${secret}`)}`
+			if (!tokens.includes(token)) tokens.push(token)
+		}
+		const addPlain = (secret: string): void => {
+			const token = `${username}:${secret}`
+			if (!tokens.includes(token)) tokens.push(token)
 		}
 
-		this.sessid = sessid
-		this.log('debug', 'Logged in to the device')
+		addDigest(password)
+		if (apiPassword !== password) addDigest(apiPassword)
+		addPlain(password)
+		if (apiPassword !== password) addPlain(apiPassword)
+
+		let reason = 'no session id returned'
+		for (const token of tokens) {
+			const response = await this.post({ login: token })
+			const sessid = response['sessid']
+			if (typeof sessid === 'string' && sessid.length > 0) {
+				this.sessid = sessid
+				this.log('debug', 'Logged in to the device')
+				return
+			}
+			reason = asString(response['_error_'], reason)
+		}
+
+		throw new NvsError(
+			`Login rejected by the device (${reason}). Check the username, the password and the API password.`,
+		)
 	}
 
-	private async post(body: NvsParams): Promise<NvsResponse> {
+	private async post(body: NvsParams, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<NvsResponse> {
 		const username = this.details.username || 'admin'
 		const password = this.details.password || '0000'
 		const credentials = Buffer.from(`${username}:${password}`, 'utf8').toString('base64')
@@ -117,7 +167,7 @@ export class NvsApi {
 					Authorization: `Basic ${credentials}`,
 				},
 				body: JSON.stringify(body),
-				signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+				signal: AbortSignal.timeout(timeoutMs),
 			})
 		} catch (error) {
 			throw new NvsError(`Cannot reach ${this.baseUrl}: ${(error as Error).message}`)
@@ -145,24 +195,46 @@ export class NvsApi {
 		return lower.includes('session') || lower.includes('login') || lower.includes('auth')
 	}
 
-	private async postWithSession(fn: string, params: NvsParams): Promise<NvsResponse> {
+	private async postWithSession(
+		fn: string,
+		params: NvsParams,
+		timeoutMs = DEFAULT_TIMEOUT_MS,
+	): Promise<NvsResponse> {
 		if (!this.sessid) await this.login()
 
 		const sessid = this.sessid
 		if (!sessid) throw new NvsError('Not logged in to the device')
 
-		return this.post({ ...stripUndefined(params), Function: fn, sessid })
+		return this.post({ ...stripUndefined(params), Function: fn, sessid }, timeoutMs)
 	}
 
+	/**
+	 * The device web server handles one request at a time and starts timing out when several are
+	 * queued, so every call goes through this chain instead of running in parallel.
+	 */
+	private queue: Promise<unknown> = Promise.resolve()
+
 	/** Sends a command to the device, logging in and retrying once if the session expired. */
-	async call(fn: string, params: NvsParams = {}): Promise<NvsResponse> {
-		let response = await this.postWithSession(fn, params)
+	call(fn: string, params: NvsParams = {}, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<NvsResponse> {
+		const task = this.queue.then(
+			() => this.callNow(fn, params, timeoutMs),
+			() => this.callNow(fn, params, timeoutMs),
+		)
+		this.queue = task.then(
+			() => undefined,
+			() => undefined,
+		)
+		return task
+	}
+
+	private async callNow(fn: string, params: NvsParams, timeoutMs: number): Promise<NvsResponse> {
+		let response = await this.postWithSession(fn, params, timeoutMs)
 
 		const error = response['_error_']
 		if (typeof error === 'string' && error.trim() !== '' && error.toLowerCase() !== 'ok') {
 			if (this.isSessionError(error)) {
 				this.sessid = null
-				response = await this.postWithSession(fn, params)
+				response = await this.postWithSession(fn, params, timeoutMs)
 			} else {
 				throw new NvsError(`${fn} failed: ${error}`)
 			}
@@ -173,12 +245,21 @@ export class NvsApi {
 
 	private checkTextReturn(fn: string, response: NvsResponse): NvsResponse {
 		const result = response['Return']
-		if (
-			typeof result === 'string' &&
-			result.trim() !== '' &&
-			result.toLowerCase() !== 'ok' &&
-			!Number.isFinite(Number(result))
-		) {
+		const numeric =
+			typeof result === 'number' ? result : typeof result === 'string' ? Number(result.trim()) : Number.NaN
+
+		// The device answers with 0 or 1 for success and with negative codes for failures.
+		if (Number.isFinite(numeric)) {
+			if (numeric < 0) {
+				const reason = RECORD_COMMANDS.has(fn)
+					? (RECORD_RETURN_ERRORS[numeric] ?? `device error ${numeric}`)
+					: `device error ${numeric}`
+				throw new NvsError(`${fn} failed: ${reason}`)
+			}
+			return response
+		}
+
+		if (typeof result === 'string' && result.trim() !== '' && result.toLowerCase() !== 'ok') {
 			throw new NvsError(`${fn} failed: ${result}`)
 		}
 		return response
@@ -201,7 +282,10 @@ export class NvsApi {
 		const params: NvsParams = { ...getParams }
 		for (const key of writableKeys) {
 			const value = current[key]
-			if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+			if (typeof value === 'string') {
+				// The device pads some values with a trailing newline.
+				params[key] = value.trim()
+			} else if (typeof value === 'number' || typeof value === 'boolean') {
 				params[key] = value
 			}
 		}

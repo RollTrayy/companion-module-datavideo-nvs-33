@@ -11,6 +11,7 @@ JSON/HTTP control interface that the device's own web UI uses.
 | HTTP port      | Port of the web interface, normally `80`.                                                                                                                                                 |
 | Username       | Web interface user. Factory default is `admin`.                                                                                                                                           |
 | Password       | Web interface password. Factory default is `0000`; leave the field empty to use that default.                                                                                             |
+| API login password | Password of the device API account, used in the `/_devN` login token. Factory default `000000`. Some firmware keeps this value even after the web interface password was changed, and only accepts the plain `user:password` token that the device's own web UI sends. |
 | Device channel | The HTTP endpoint used for commands: `0` talks to `/_dev0`, `1` to `/_dev1`, and so on. Keep this at `0` for an NVS-33.                                                                   |
 | Poll interval  | How often the module reads the device state, in milliseconds. `0` disables periodic polling; the state is then only refreshed by the button actions and by **Device: Refresh state now**. |
 
@@ -56,7 +57,15 @@ the current block first and only replaces the value you changed. Nothing else is
 ## Recording (SD card)
 
 - **Recording: Start / Stop / Toggle** for the main or sub recording.
-- **Recording: Set file properties** – file name, container (AVI/MP4/TS/MOV) and segment duration.
+- A single press is enough: the presets fire on press, no long press is needed.
+- **Recording: Set file properties** – file name and split size (200 MB to 4 GB, or 30 to 120 minutes).
+
+A single press is enough. The device itself takes 6 to 9 s to answer a start or stop while it
+finalises the file, so the button may stay unchanged for a few seconds; this is expected. The module
+sends the command once, checks the device state and sends it again only if the state did not change.
+While a command is running, a repeated press for the same state is ignored and a press for the
+opposite state is applied as soon as the current command finishes: the device only handles one
+request at a time and starts timing out when several are queued.
 
 ## Inputs and audio
 
@@ -133,6 +142,9 @@ exposed by this module.
 
 - **Connection failure / login rejected** – check the address, port and credentials. The
   NVS-33 uses `admin` / `0000` after a factory reset.
+- **`Login rejected by the device (auth failed)`** – the HTTP basic authentication succeeded
+  but the API account refused the login token. Set **API login password** to the device API
+  password (factory default `000000`); on some firmware this differs from the web password.
 - **Commands succeed but variables stay empty** – increase the poll interval or press
   **Device: Refresh state now**. Polling is disabled when the interval is `0`.
 - **A production function answers with an error** – the device does not implement it; this is
