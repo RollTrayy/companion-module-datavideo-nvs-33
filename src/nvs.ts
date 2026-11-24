@@ -195,11 +195,7 @@ export class NvsApi {
 		return lower.includes('session') || lower.includes('login') || lower.includes('auth')
 	}
 
-	private async postWithSession(
-		fn: string,
-		params: NvsParams,
-		timeoutMs = DEFAULT_TIMEOUT_MS,
-	): Promise<NvsResponse> {
+	private async postWithSession(fn: string, params: NvsParams, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<NvsResponse> {
 		if (!this.sessid) await this.login()
 
 		const sessid = this.sessid
@@ -215,10 +211,10 @@ export class NvsApi {
 	private queue: Promise<unknown> = Promise.resolve()
 
 	/** Sends a command to the device, logging in and retrying once if the session expired. */
-	call(fn: string, params: NvsParams = {}, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<NvsResponse> {
+	async call(fn: string, params: NvsParams = {}, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<NvsResponse> {
 		const task = this.queue.then(
-			() => this.callNow(fn, params, timeoutMs),
-			() => this.callNow(fn, params, timeoutMs),
+			async () => this.callNow(fn, params, timeoutMs),
+			async () => this.callNow(fn, params, timeoutMs),
 		)
 		this.queue = task.then(
 			() => undefined,

@@ -40,6 +40,11 @@ export type VariablesSchema = {
 	device_name: string
 	firmware_version: string
 	software_version: string
+	preview_status: string
+	preview_error: string
+	preview_age: string
+	preview_last_frame: string
+	preview_mode: string
 }
 
 export function UpdateVariableDefinitions(self: ModuleInstance): void {
@@ -74,6 +79,11 @@ export function UpdateVariableDefinitions(self: ModuleInstance): void {
 		device_name: { name: 'Device name' },
 		firmware_version: { name: 'Firmware version' },
 		software_version: { name: 'Software version' },
+		preview_status: { name: 'Video preview: status (Ready, No stream, No signal, ffmpeg not found, ...)' },
+		preview_error: { name: 'Video preview: last error detail' },
+		preview_age: { name: 'Video preview: age of the last frame (seconds)' },
+		preview_last_frame: { name: 'Video preview: time of the last frame' },
+		preview_mode: { name: 'Video preview: image mode (png64 / imageBuffer)' },
 	})
 }
 
@@ -119,5 +129,11 @@ export function UpdateVariableValues(self: ModuleInstance): void {
 		device_name: state.deviceName,
 		firmware_version: state.version.firmware,
 		software_version: state.version.software,
+		preview_status: state.preview.status,
+		preview_error: state.preview.error,
+		preview_age:
+			state.preview.lastOkAt > 0 ? String(Math.max(0, Math.round((Date.now() - state.preview.lastOkAt) / 1000))) : '',
+		preview_last_frame: state.preview.lastOkAt > 0 ? new Date(state.preview.lastOkAt).toISOString() : '',
+		preview_mode: state.preview.mode,
 	})
 }

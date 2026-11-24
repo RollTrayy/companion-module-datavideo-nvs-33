@@ -1,7 +1,10 @@
 import type {
 	CompanionMigrationAction,
 	CompanionMigrationOptionValues,
+	CompanionStaticUpgradeProps,
+	CompanionStaticUpgradeResult,
 	CompanionStaticUpgradeScript,
+	CompanionUpgradeContext,
 } from '@companion-module/base'
 import type { ModuleConfig } from './config.js'
 
@@ -32,36 +35,39 @@ function wrapLike(original: MigrationOptionValue, value: number): MigrationOptio
 	return (isWrapped ? { value, isExpression: false } : value) as MigrationOptionValue
 }
 
-export const UpgradeScripts: CompanionStaticUpgradeScript<ModuleConfig>[] = [
-	/*
-	 * The "Recording: Set file properties" action used to expose fileType and fileLive,
-	 * which this firmware ignores: it only accepts FileName, FileSize and LoopRecord.
-	 * The options are now the file name and the split size, so the old segment duration
-	 * is carried over (30/60/90/120 minutes) and anything else falls back to 4 GB.
-	 */
-	(_context, props) => {
-		const updatedActions: CompanionMigrationAction[] = []
+/*
+ * The "Recording: Set file properties" action used to expose fileType and fileLive,
+ * which this firmware ignores: it only accepts FileName, FileSize and LoopRecord.
+ * The options are now the file name and the split size, so the old segment duration
+ * is carried over (30/60/90/120 minutes) and anything else falls back to 4 GB.
+ */
+function upgradeFileProperties(
+	_context: CompanionUpgradeContext<ModuleConfig>,
+	props: CompanionStaticUpgradeProps<ModuleConfig, undefined>,
+): CompanionStaticUpgradeResult<ModuleConfig, undefined> {
+	const updatedActions: CompanionMigrationAction[] = []
 
-		for (const action of props.actions) {
-			if (action.actionId !== 'record_set_property') continue
-			if (action.options.fileSize !== undefined) continue
-			if (action.options.fileLive === undefined && action.options.fileType === undefined) continue
+	for (const action of props.actions) {
+		if (action.actionId !== 'record_set_property') continue
+		if (action.options.fileSize !== undefined) continue
+		if (action.options.fileLive === undefined && action.options.fileType === undefined) continue
 
-			const minutes = Number(unwrapOption(action.options.fileLive))
-			const splitSize = DURATION_TO_SPLIT_SIZE[minutes] ?? DEFAULT_SPLIT_SIZE
+		const minutes = Number(unwrapOption(action.options.fileLive))
+		const splitSize = DURATION_TO_SPLIT_SIZE[minutes] ?? DEFAULT_SPLIT_SIZE
 
-			const options = { ...action.options }
-			delete options.fileType
-			delete options.fileLive
-			options.fileSize = wrapLike(action.options.fileLive, splitSize)
+		const options = { ...action.options }
+		delete options.fileType
+		delete options.fileLive
+		options.fileSize = wrapLike(action.options.fileLive, splitSize)
 
-			updatedActions.push({ ...action, options })
-		}
+		updatedActions.push({ ...action, options })
+	}
 
-		return {
-			updatedConfig: null,
-			updatedActions,
-			updatedFeedbacks: [],
-		}
-	},
-]
+	return {
+		updatedConfig: null,
+		updatedActions,
+		updatedFeedbacks: [],
+	}
+}
+
+export const UpgradeScripts: CompanionStaticUpgradeScript<ModuleConfig>[] = [upgradeFileProperties]

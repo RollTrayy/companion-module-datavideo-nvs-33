@@ -5,6 +5,7 @@ import { UpgradeScripts } from './upgrades.js'
 import { UpdateActions, type ActionsSchema } from './actions.js'
 import { UpdateFeedbacks, type FeedbacksSchema } from './feedbacks.js'
 import { UpdatePresets } from './presets.js'
+import { grabFrame, previewStatusText, resolveFfmpeg, type PreviewImageMode, type PreviewRawImage } from './preview.js'
 import {
 	NvsApi,
 	RECORD_COMMAND_TIMEOUT_MS,
@@ -65,6 +66,20 @@ export type ModuleState = {
 	pgm: { type: number; arg1: number; arg2: number; scale: number; bgColor: string }
 	multiview: { type: number; multiviewFps: number; pgmFps: number; multiviewVolume: number; pgmVolume: number }
 	hlsPreview: boolean
+	preview: {
+		image: string
+		tiles: string[]
+		rawImage: PreviewRawImage | undefined
+		rawTiles: PreviewRawImage[]
+		at: number
+		lastOkAt: number
+		error: string
+		status: string
+		mode: PreviewImageMode
+		/** Preview switched on at runtime, by the `preview_toggle` action. */
+		active: boolean
+		rtspPort: number
+	}
 	storage: { capacity: string; remain: string }
 	version: { software: string; firmware: string; hardware: string }
 	deviceName: string
@@ -94,6 +109,19 @@ function createDefaultState(): ModuleState {
 		pgm: { type: -1, arg1: -1, arg2: -1, scale: -1, bgColor: '' },
 		multiview: { type: -1, multiviewFps: 0, pgmFps: 0, multiviewVolume: 0, pgmVolume: 0 },
 		hlsPreview: false,
+		preview: {
+			image: '',
+			tiles: [],
+			rawImage: undefined,
+			rawTiles: [],
+			at: 0,
+			lastOkAt: 0,
+			error: '',
+			status: 'Waiting for frame…',
+			mode: 'png64',
+			active: false,
+			rtspPort: 0,
+		},
 		storage: { capacity: '', remain: '' },
 		version: { software: '', firmware: '', hardware: '' },
 		deviceName: '',
@@ -129,6 +157,11 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	private pendingRecordingStatus = new Map<number, 0 | 1>()
 	private pollTimer: NodeJS.Timeout | undefined
 	private refreshTimer: NodeJS.Timeout | undefined
+	private previewTimer: NodeJS.Timeout | undefined
+	private previewFirstGrabTimer: NodeJS.Timeout | undefined
+	private previewInFlight = false
+	/** True when the module itself started the stream, so it may stop it again. */
+	private previewStartedStream = false
 	private polling = false
 	private pollCount = 0
 
@@ -166,8 +199,291 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		await this.connect()
 	}
 
+	/**
+	 * Grabs one frame of the RTSP stream at a fixed interval. The device exposes no snapshot
+	 * endpoint, so a decoder (ffmpeg) is needed; the frame is published to the `video_preview`
+	 * feedback, which draws it as the button image.
+	 */
+	private startPreview(firstGrabDelayMs = 0): void {
+		this.stopPreview()
+		// The configuration only sets the initial state (see connect); the toggle action owns it at runtime.
+		if (!this.state.preview.active) return
+
+		const configured = Number(this.config.previewInterval)
+		const interval = Number.isFinite(configured) && configured > 0 ? Math.max(configured, 2000) : 10000
+
+		this.state.preview.mode = this.previewImageMode()
+		this.log(
+			'info',
+			`Preview: refresh every ${Math.round(interval / 1000)} s via ${resolveFfmpeg(this.config.ffmpegPath)} (${this.state.preview.mode})`,
+		)
+		if (firstGrabDelayMs > 0) {
+			// Let the device bring its RTSP server up before asking for a frame.
+			this.previewFirstGrabTimer = setTimeout(() => {
+				this.previewFirstGrabTimer = undefined
+				void this.refreshPreview()
+			}, firstGrabDelayMs)
+		} else {
+			void this.refreshPreview()
+		}
+		this.previewTimer = setInterval(() => {
+			void this.refreshPreview()
+		}, interval)
+	}
+
+	/** Turns the preview on or off. Turning it on starts the RTSP stream when the device is idle. */
+	async setPreviewActive(active: boolean): Promise<void> {
+		const preview = this.state.preview
+		if (preview.active === active) {
+			this.log('info', `Preview: already ${active ? 'on' : 'off'}`)
+			return
+		}
+
+		preview.active = active
+
+		if (!active) {
+			this.stopPreview()
+			this.applyPreviewFailure('preview turned off')
+			await this.releasePreviewStream()
+			this.log('info', 'Preview: turned off')
+			return
+		}
+
+		await this.ensurePreviewStream()
+		// The device needs a few seconds before its RTSP server answers.
+		this.startPreview(6000)
+		this.log('info', 'Preview: turned on')
+	}
+
+	async togglePreview(): Promise<void> {
+		await this.setPreviewActive(!this.state.preview.active)
+	}
+
+	/**
+	 * The preview needs the device RTSP server, which only runs while a stream is active. When the
+	 * device is idle the module starts the main RTSP stream itself and remembers that it did, so a
+	 * preview switch-off never stops a stream the user started for other reasons.
+	 */
+	private async ensurePreviewStream(): Promise<void> {
+		if (!this.streamingActive()) {
+			try {
+				// Starting a stream takes several seconds on this firmware, longer than the default timeout.
+				await this.api.call(
+					'APPS_SET_STREAMING_STATUS',
+					{ StreamNum: 1, EncoderNum: 0, StreamType: 0, Status: 1 },
+					30000,
+				)
+			} catch (error) {
+				this.log(
+					'warn',
+					`Preview: the RTSP start call did not answer cleanly (${error instanceof Error ? error.message : String(error)})`,
+				)
+			}
+
+			// The device can apply the start after the call returned or timed out, so the real state decides.
+			this.previewStartedStream = await this.waitForStreaming(true, 10000)
+			if (this.previewStartedStream) this.log('info', 'Preview: started the main RTSP stream for the preview')
+			else this.log('warn', 'Preview: the main RTSP stream did not start, frames will not arrive')
+			this.refreshSoon()
+		} else {
+			this.previewStartedStream = false
+		}
+
+		// Use the port the device actually serves RTSP on, when it reports one.
+		try {
+			const rtsp = await this.api.call('APPS_GET_RTSP_PROPERTY', { StreamNum: 1 })
+			const port = asNumber(rtsp['RtspPort'])
+			this.state.preview.rtspPort = port > 0 && port <= 65535 ? port : 0
+			if (this.state.preview.rtspPort > 0) {
+				this.log('debug', `Preview: device RTSP port is ${this.state.preview.rtspPort}`)
+			}
+		} catch (error) {
+			this.log(
+				'debug',
+				`Preview: RTSP properties unavailable (${error instanceof Error ? error.message : String(error)})`,
+			)
+		}
+	}
+
+	private async waitForStreaming(status: boolean, timeoutMs: number): Promise<boolean> {
+		const expected = status ? 1 : 0
+		const started = Date.now()
+
+		while (Date.now() - started < timeoutMs) {
+			try {
+				const current = await this.api.call('APPS_GET_STREAMING_STATUS', { StreamNum: 1 })
+				if (asNumber(current['Status']) === expected) return true
+			} catch {
+				// The device can be busy while it starts streaming; keep polling.
+			}
+			await new Promise((resolve) => setTimeout(resolve, 1000))
+		}
+
+		return false
+	}
+
+	/** Stops the stream, but only when the module started it for the preview. */
+	private async releasePreviewStream(): Promise<void> {
+		if (!this.previewStartedStream) return
+		this.previewStartedStream = false
+
+		try {
+			const current = await this.api.call('APPS_GET_STREAMING_STATUS', { StreamNum: 1 })
+			if (asNumber(current['Status']) !== 1) return
+			await this.api.call('APPS_SET_STREAMING_STATUS', {
+				StreamNum: 1,
+				EncoderNum: 0,
+				StreamType: asNumber(current['StreamType']),
+				Status: 0,
+			})
+			this.log('info', 'Preview: stopped the RTSP stream it had started')
+			this.refreshSoon()
+		} catch (error) {
+			this.log(
+				'warn',
+				`Preview: could not stop the RTSP stream (${error instanceof Error ? error.message : String(error)})`,
+			)
+		}
+	}
+
+	private stopPreview(): void {
+		if (this.previewTimer) {
+			clearInterval(this.previewTimer)
+			this.previewTimer = undefined
+		}
+		if (this.previewFirstGrabTimer) {
+			clearTimeout(this.previewFirstGrabTimer)
+			this.previewFirstGrabTimer = undefined
+		}
+	}
+
+	private previewImageMode(): PreviewImageMode {
+		return this.config?.previewImageMode === 'imageBuffer' ? 'imageBuffer' : 'png64'
+	}
+
+	/** True when the device runs a stream, which is what starts its RTSP server. */
+	private streamingActive(): boolean {
+		return this.state.streaming[1]?.status === 1 || this.state.streaming[2]?.status === 1
+	}
+
+	/**
+	 * Keeps the readable status of the preview up to date: the button shows this text instead of a
+	 * black square whenever there is no frame to draw.
+	 */
+	private updatePreviewStatus(): void {
+		const preview = this.state.preview
+		const status = previewStatusText({
+			enabled: preview.active,
+			ffmpegPresent: !preview.error.includes('ENOENT'),
+			streaming: this.streamingActive(),
+			signal: this.state.input.signal,
+			hasImage: !!preview.image || !!preview.rawImage,
+			error: preview.error,
+		})
+
+		if (status === preview.status) return
+		preview.status = status
+		UpdateVariableValues(this)
+		this.checkFeedbacks(
+			'video_preview',
+			'video_preview_tile',
+			'preview_active',
+			'preview_available',
+			'preview_unavailable',
+		)
+	}
+
+	async refreshPreview(): Promise<void> {
+		if (!this.state.preview.active || this.previewInFlight) return
+
+		this.previewInFlight = true
+		try {
+			const preview = this.state.preview
+			preview.mode = this.previewImageMode()
+
+			// The device only runs its RTSP server while streaming, so a grab would just wait for a
+			// connection that never comes: report it on the button instead.
+			if (!this.streamingActive()) {
+				this.applyPreviewFailure('no stream running on the device')
+				return
+			}
+
+			const host = this.config.host?.trim() || '127.0.0.1'
+			const port = preview.rtspPort || Number(this.config.previewRtspPort) || 554
+			const ffmpeg = resolveFfmpeg(this.config.ffmpegPath)
+			const result = await grabFrame(ffmpeg, `rtsp://${host}:${port}/live`, preview.mode)
+
+			const images = result.images
+			const rawImages = result.rawImages
+			if (images && images.length > 0) {
+				const [frame, ...tiles] = images
+				if (!preview.image) this.log('info', 'Preview: first frame received from the device stream')
+				preview.image = frame
+				preview.tiles = tiles
+				preview.rawImage = undefined
+				preview.rawTiles = []
+				preview.at = Date.now()
+				preview.lastOkAt = preview.at
+				preview.error = ''
+				this.updatePreviewStatus()
+			} else if (rawImages && rawImages.length > 0) {
+				const [frame, ...tiles] = rawImages
+				if (!preview.rawImage) this.log('info', 'Preview: first frame received from the device stream')
+				preview.image = ''
+				preview.tiles = []
+				preview.rawImage = frame
+				preview.rawTiles = tiles
+				preview.at = Date.now()
+				preview.lastOkAt = preview.at
+				preview.error = ''
+				this.updatePreviewStatus()
+			} else {
+				const error = result.error ?? 'no frame'
+				if (!preview.error) this.log('info', `Preview frame unavailable: ${error}`)
+				else this.log('debug', `Preview frame unavailable: ${error}`)
+				this.applyPreviewFailure(error)
+			}
+
+			UpdateVariableValues(this)
+			this.checkFeedbacks(
+				'video_preview',
+				'video_preview_tile',
+				'preview_active',
+				'preview_available',
+				'preview_unavailable',
+			)
+		} finally {
+			this.previewInFlight = false
+		}
+	}
+
+	/**
+	 * Drops the stale picture and stores the reason, so the buttons show the readable message rather
+	 * than the last frame or an empty black key. The status text itself is always derived in
+	 * updatePreviewStatus, so the button and the variables cannot disagree.
+	 */
+	private applyPreviewFailure(error: string): void {
+		const preview = this.state.preview
+		preview.image = ''
+		preview.tiles = []
+		preview.rawImage = undefined
+		preview.rawTiles = []
+		preview.at = Date.now()
+		preview.error = error
+		this.updatePreviewStatus()
+		UpdateVariableValues(this)
+		this.checkFeedbacks(
+			'video_preview',
+			'video_preview_tile',
+			'preview_active',
+			'preview_available',
+			'preview_unavailable',
+		)
+	}
+
 	async destroy(): Promise<void> {
 		this.stopPolling()
+		this.stopPreview()
 		if (this.refreshTimer) {
 			clearTimeout(this.refreshTimer)
 			this.refreshTimer = undefined
@@ -254,7 +570,10 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 				try {
 					await this.ensureRecordOperationMode()
 				} catch (error) {
-					this.log('warn', `${label}: encoder mode switch failed (${error instanceof Error ? error.message : String(error)}), recording anyway`)
+					this.log(
+						'warn',
+						`${label}: encoder mode switch failed (${error instanceof Error ? error.message : String(error)}), recording anyway`,
+					)
 				}
 			}
 
@@ -396,9 +715,12 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			return
 		}
 
+		// The configuration decides the initial state; the `preview_toggle` action changes it at runtime.
+		this.state.preview.active = this.config?.previewEnabled !== false
 		await this.readDeviceInfo()
 		await this.poll()
 		this.startPolling()
+		this.startPreview()
 	}
 
 	private startPolling(): void {
@@ -470,6 +792,12 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 				'multiview_type_is',
 				'hls_preview_active',
 			)
+
+			// A finished stream keeps its last picture otherwise, which looks like a live feed.
+			if (!this.streamingActive() && (this.state.preview.image || this.state.preview.rawImage)) {
+				this.applyPreviewFailure('no stream running on the device')
+			}
+			this.updatePreviewStatus()
 		} catch (error) {
 			this.api.resetSession()
 			this.reportFailure(error)

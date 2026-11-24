@@ -124,6 +124,25 @@ export function UpdatePresets(self: ModuleInstance): void {
 		],
 	}
 
+	presets['record_status_indicator'] = {
+		type: 'simple',
+		name: 'Recording status: red while recording, black when idle',
+		style: {
+			text: `● REC\\n$(${MODULE_ID}:recording_main_status)`,
+			size: '14',
+			color: 0xffffff,
+			bgcolor: 0x000000,
+		},
+		steps: [{ down: [{ actionId: 'record_toggle', options: { record: 1 } }], up: [] }],
+		feedbacks: [
+			{
+				feedbackId: 'recording_active',
+				options: { record: 1 },
+				style: { bgcolor: 0xff0000, color: 0xffffff },
+			},
+		],
+	}
+
 	presets['record_start'] = {
 		type: 'simple',
 		name: 'Recording: Start',
@@ -336,6 +355,185 @@ export function UpdatePresets(self: ModuleInstance): void {
 		],
 	}
 
+	presets['storage_sd_info'] = {
+		type: 'simple',
+		name: 'Storage: SD free space',
+		style: {
+			text: `SD\\n$(${MODULE_ID}:storage_remaining)\\n/ $(${MODULE_ID}:storage_capacity)`,
+			size: '7',
+			color: 0xffffff,
+			bgcolor: 0x000000,
+		},
+		steps: [{ down: [{ actionId: 'refresh', options: {} }], up: [] }],
+		feedbacks: [],
+	}
+
+	presets['input_sdi_format'] = {
+		type: 'simple',
+		name: 'Input: SDI format (resolution / fps / scan)',
+		style: {
+			text: `SDI\\n$(${MODULE_ID}:input_resolution) $(${MODULE_ID}:input_framerate) fps\\n$(${MODULE_ID}:input_scan)`,
+			size: '7',
+			color: 0xffffff,
+			bgcolor: 0x000000,
+		},
+		steps: [{ down: [{ actionId: 'refresh', options: {} }], up: [] }],
+		feedbacks: [
+			{
+				feedbackId: 'signal_present',
+				options: {},
+				style: { bgcolor: 0x00ff00, color: 0x000000 },
+			},
+		],
+	}
+
+	presets['input_active'] = {
+		type: 'simple',
+		name: 'Input: active source (SDI/HDMI)',
+		style: {
+			text: `IN\\n$(${MODULE_ID}:video_source)`,
+			size: '18',
+			color: 0xffffff,
+			bgcolor: 0x000000,
+		},
+		steps: [{ down: [{ actionId: 'refresh', options: {} }], up: [] }],
+		feedbacks: [],
+	}
+
+	presets['sig_status'] = {
+		type: 'simple',
+		name: 'Preview: Signal present',
+		style: {
+			text: `SIGNAL\\n$(${MODULE_ID}:input_signal)`,
+			size: '14',
+			color: 0xffffff,
+			bgcolor: 0x000000,
+		},
+		steps: [{ down: [{ actionId: 'refresh', options: {} }], up: [] }],
+		feedbacks: [
+			{
+				feedbackId: 'signal_present',
+				options: {},
+				style: { bgcolor: 0x00ff00, color: 0x000000 },
+			},
+		],
+	}
+
+	presets['sig_resolution'] = {
+		type: 'simple',
+		name: 'Preview: Resolution',
+		style: {
+			text: `RES\\n$(${MODULE_ID}:input_resolution)`,
+			size: '14',
+			color: 0xffffff,
+			bgcolor: 0x000000,
+		},
+		steps: [{ down: [{ actionId: 'refresh', options: {} }], up: [] }],
+		feedbacks: [],
+	}
+
+	presets['sig_framerate'] = {
+		type: 'simple',
+		name: 'Preview: Frame rate',
+		style: {
+			text: `FPS\\n$(${MODULE_ID}:input_framerate)`,
+			size: '14',
+			color: 0xffffff,
+			bgcolor: 0x000000,
+		},
+		steps: [{ down: [{ actionId: 'refresh', options: {} }], up: [] }],
+		feedbacks: [],
+	}
+
+	presets['sig_scan'] = {
+		type: 'simple',
+		name: 'Preview: Scan mode',
+		style: {
+			text: `SCAN\\n$(${MODULE_ID}:input_scan)`,
+			size: '14',
+			color: 0xffffff,
+			bgcolor: 0x000000,
+		},
+		steps: [{ down: [{ actionId: 'refresh', options: {} }], up: [] }],
+		feedbacks: [],
+	}
+
+	presets['sig_source'] = {
+		type: 'simple',
+		name: 'Preview: Video source',
+		style: {
+			text: `SOURCE\\n$(${MODULE_ID}:video_source)`,
+			size: '14',
+			color: 0xffffff,
+			bgcolor: 0x000000,
+		},
+		steps: [{ down: [{ actionId: 'refresh', options: {} }], up: [] }],
+		feedbacks: [],
+	}
+
+	presets['sig_audio_format'] = {
+		type: 'simple',
+		name: 'Preview: Audio format',
+		style: {
+			text: `AUDIO\\n$(${MODULE_ID}:input_audio)`,
+			size: '7',
+			color: 0xffffff,
+			bgcolor: 0x000000,
+		},
+		steps: [{ down: [{ actionId: 'refresh', options: {} }], up: [] }],
+		feedbacks: [],
+	}
+
+	presets['sig_audio_source'] = {
+		type: 'simple',
+		name: 'Preview: Audio source',
+		style: {
+			text: `A.SRC\\n$(${MODULE_ID}:audio_source)`,
+			size: '14',
+			color: 0xffffff,
+			bgcolor: 0x000000,
+		},
+		steps: [{ down: [{ actionId: 'refresh', options: {} }], up: [] }],
+		feedbacks: [],
+	}
+
+	presets['preview_toggle'] = {
+		type: 'simple',
+		name: 'Video preview: on/off (starts the RTSP stream when needed)',
+		style: {
+			text: `PREVIEW\\n$(${MODULE_ID}:preview_status)`,
+			size: '7',
+			color: 0xffffff,
+			bgcolor: 0x000000,
+		},
+		steps: [{ down: [{ actionId: 'preview_toggle', options: {} }], up: [] }],
+		feedbacks: [
+			{
+				feedbackId: 'preview_active',
+				options: {},
+				style: { bgcolor: 0x00aa00, color: 0xffffff },
+			},
+		],
+	}
+
+	presets['preview_video'] = {
+		type: 'simple',
+		name: 'Preview: live video frame (10 s fresh)',
+		style: { text: '', size: 'auto', color: 0xffffff, bgcolor: 0x000000 },
+		steps: [{ down: [{ actionId: 'refresh', options: {} }], up: [] }],
+		feedbacks: [{ feedbackId: 'video_preview', options: {} }],
+	}
+
+	for (let tile = 1; tile <= 9; tile += 1) {
+		presets[`preview_tile_${tile}`] = {
+			type: 'simple',
+			name: `Video preview 3x3: tile ${tile} of 9`,
+			style: { text: '', size: 'auto', color: 0xffffff, bgcolor: 0x000000 },
+			steps: [{ down: [{ actionId: 'refresh', options: {} }], up: [] }],
+			feedbacks: [{ feedbackId: 'video_preview_tile', options: { tile } }],
+		}
+	}
+
 	presets['device_refresh'] = {
 		type: 'simple',
 		name: 'Device: Refresh state',
@@ -379,7 +577,7 @@ export function UpdatePresets(self: ModuleInstance): void {
 					id: 'recording-group',
 					type: 'simple',
 					name: 'Record to card',
-					presets: ['record_toggle', 'record_start', 'record_stop'],
+					presets: ['record_toggle', 'record_status_indicator', 'record_start', 'record_stop'],
 				},
 			],
 		},
@@ -411,6 +609,54 @@ export function UpdatePresets(self: ModuleInstance): void {
 			definitions: [
 				{ id: 'pgm-group', type: 'simple', name: 'PGM layout', presets: ['pgm_full', 'pgm_pip', 'pgm_pbp'] },
 				{ id: 'monitor-group', type: 'simple', name: 'Monitor output', presets: ['multiview_multi', 'multiview_pgm'] },
+			],
+		},
+		{
+			id: 'info',
+			name: 'Information',
+			definitions: [
+				{
+					id: 'info-group',
+					type: 'simple',
+					name: 'Device info',
+					presets: ['storage_sd_info', 'input_sdi_format', 'input_active'],
+				},
+				{
+					id: 'video-preview-group',
+					type: 'simple',
+					name: 'Video preview',
+					presets: ['preview_toggle', 'preview_video'],
+				},
+				{
+					id: 'video-preview-9-group',
+					type: 'simple',
+					name: 'Video preview split on 9 keys (3x3)',
+					presets: [
+						'preview_tile_1',
+						'preview_tile_2',
+						'preview_tile_3',
+						'preview_tile_4',
+						'preview_tile_5',
+						'preview_tile_6',
+						'preview_tile_7',
+						'preview_tile_8',
+						'preview_tile_9',
+					],
+				},
+				{
+					id: 'signal-preview-group',
+					type: 'simple',
+					name: 'Signal preview (7 keys)',
+					presets: [
+						'sig_status',
+						'sig_resolution',
+						'sig_framerate',
+						'sig_scan',
+						'sig_source',
+						'sig_audio_format',
+						'sig_audio_source',
+					],
+				},
 			],
 		},
 		{

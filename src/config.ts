@@ -6,6 +6,11 @@ export type ModuleConfig = {
 	username: string
 	channel: number
 	pollInterval: number
+	previewEnabled: boolean
+	previewInterval: number
+	previewRtspPort: number
+	ffmpegPath: string
+	previewImageMode: 'png64' | 'imageBuffer'
 }
 
 export type ModuleSecrets = {
@@ -80,6 +85,63 @@ export function GetConfigFields(): SomeCompanionConfigField[] {
 			min: 0,
 			max: 60000,
 			default: 3000,
+		},
+		{
+			type: 'static-text',
+			id: 'preview-info',
+			label: 'Video preview',
+			width: 12,
+			value:
+				'The NVS-33 has no JPEG snapshot function, so the preview decodes a single frame of its RTSP ' +
+				'stream with ffmpeg and shows it on a button. The RTSP server of the device only runs while a ' +
+				'stream is started (any protocol), so the preview shows a readable message otherwise ' +
+				'(no stream, no signal, ffmpeg missing or error). ffmpeg is looked up in ' +
+				'the path below, then in a "ffmpeg" folder next to the module, then in the system PATH. ' +
+				'The image mode selects how the frame is drawn: png64 (JPEG image, default) or imageBuffer ' +
+				'(raw RGB pixels). Switch to imageBuffer if the preview stays blank on your Companion version.',
+		},
+		{
+			type: 'checkbox',
+			id: 'previewEnabled',
+			label: 'Enable the video preview',
+			width: 4,
+			default: true,
+		},
+		{
+			type: 'number',
+			id: 'previewInterval',
+			label: 'Preview refresh interval (ms)',
+			width: 4,
+			min: 2000,
+			max: 120000,
+			default: 10000,
+		},
+		{
+			type: 'number',
+			id: 'previewRtspPort',
+			label: 'RTSP port of the device',
+			width: 4,
+			min: 1,
+			max: 65535,
+			default: 554,
+		},
+		{
+			type: 'textinput',
+			id: 'ffmpegPath',
+			label: 'ffmpeg path (empty = automatic)',
+			width: 12,
+			default: '',
+		},
+		{
+			type: 'dropdown',
+			id: 'previewImageMode',
+			label: 'Preview image mode (png64 = JPEG, imageBuffer = raw RGB fallback)',
+			width: 12,
+			choices: [
+				{ id: 'png64', label: 'png64 (JPEG data URI, default)' },
+				{ id: 'imageBuffer', label: 'imageBuffer (raw RGB pixels, fallback)' },
+			],
+			default: 'png64',
 		},
 	]
 }

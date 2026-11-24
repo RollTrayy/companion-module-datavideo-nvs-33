@@ -15,6 +15,7 @@ export type ActionsSchema = {
 	streaming_start: { options: { stream: number; streamType: number } }
 	streaming_stop: { options: { stream: number } }
 	streaming_toggle: { options: { stream: number; streamType: number } }
+	preview_toggle: { options: Record<string, never> }
 	encoder_set_bitrate: { options: { encoder: number; bitrate: number } }
 	encoder_set_resolution: { options: { encoder: number; width: number; height: number } }
 	encoder_set_framerate: { options: { encoder: number; framerate: number } }
@@ -253,6 +254,15 @@ export function UpdateActions(self: ModuleInstance): void {
 					Status: isStreaming ? 0 : 1,
 				})
 				self.refreshSoon()
+			},
+		},
+		preview_toggle: {
+			name: 'Video preview: Toggle',
+			description:
+				'Switches the video preview on or off. On: starts the main RTSP stream when the device is idle, so a frame can be grabbed. Off: stops the preview, and stops that stream only if the module started it.',
+			options: [],
+			callback: async () => {
+				await self.togglePreview()
 			},
 		},
 		encoder_set_bitrate: {
