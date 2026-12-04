@@ -5,7 +5,6 @@ import { UpgradeScripts } from './upgrades.js'
 import { UpdateActions, type ActionsSchema } from './actions.js'
 import { UpdateFeedbacks, type FeedbacksSchema } from './feedbacks.js'
 import { UpdatePresets } from './presets.js'
-import { grabFrame, previewStatusText, resolveFfmpeg, type PreviewImageMode, type PreviewRawImage } from './preview.js'
 import {
 	NvsApi,
 	RECORD_COMMAND_TIMEOUT_MS,
@@ -14,6 +13,8 @@ import {
 	asString,
 	type NvsParams,
 	type NvsResponse,
+	readEncoderGroup,
+	saveEncoderStateAndStopLed,
 } from './nvs.js'
 
 export type ModuleSchema = {
@@ -66,20 +67,6 @@ export type ModuleState = {
 	pgm: { type: number; arg1: number; arg2: number; scale: number; bgColor: string }
 	multiview: { type: number; multiviewFps: number; pgmFps: number; multiviewVolume: number; pgmVolume: number }
 	hlsPreview: boolean
-	preview: {
-		image: string
-		tiles: string[]
-		rawImage: PreviewRawImage | undefined
-		rawTiles: PreviewRawImage[]
-		at: number
-		lastOkAt: number
-		error: string
-		status: string
-		mode: PreviewImageMode
-		/** Preview switched on at runtime, by the `preview_toggle` action. */
-		active: boolean
-		rtspPort: number
-	}
 	storage: { capacity: string; remain: string }
 	version: { software: string; firmware: string; hardware: string }
 	deviceName: string
@@ -109,19 +96,6 @@ function createDefaultState(): ModuleState {
 		pgm: { type: -1, arg1: -1, arg2: -1, scale: -1, bgColor: '' },
 		multiview: { type: -1, multiviewFps: 0, pgmFps: 0, multiviewVolume: 0, pgmVolume: 0 },
 		hlsPreview: false,
-		preview: {
-			image: '',
-			tiles: [],
-			rawImage: undefined,
-			rawTiles: [],
-			at: 0,
-			lastOkAt: 0,
-			error: '',
-			status: 'Waiting for frame…',
-			mode: 'png64',
-			active: false,
-			rtspPort: 0,
-		},
 		storage: { capacity: '', remain: '' },
 		version: { software: '', firmware: '', hardware: '' },
 		deviceName: '',
@@ -155,13 +129,18 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	private recordingCommandInFlight = new Set<number>()
 	private recordingCommandTarget = new Map<number, 0 | 1>()
 	private pendingRecordingStatus = new Map<number, 0 | 1>()
+	/** Operation mode the device was in before a recording forced Record Only, restored on stop. */
+	private operationModeBeforeRecord: number | null = null
+	/** Encoder property writes run one after the other; see setEncoderGroup. */
+	private encoderWriteQueue: Promise<void> = Promise.resolve()
+	/** True while the two-step encoder write that changes the input is running (~20 s). */
+	sourceCommandInFlight = false
+	/** Input being written by the running change. */
+	sourceCommandTarget: number | null = null
+	/** Input requested while a change is running, applied when the current one finishes. */
+	pendingSourceRequest: number | null = null
 	private pollTimer: NodeJS.Timeout | undefined
 	private refreshTimer: NodeJS.Timeout | undefined
-	private previewTimer: NodeJS.Timeout | undefined
-	private previewFirstGrabTimer: NodeJS.Timeout | undefined
-	private previewInFlight = false
-	/** True when the module itself started the stream, so it may stop it again. */
-	private previewStartedStream = false
 	private polling = false
 	private pollCount = 0
 
@@ -199,291 +178,8 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		await this.connect()
 	}
 
-	/**
-	 * Grabs one frame of the RTSP stream at a fixed interval. The device exposes no snapshot
-	 * endpoint, so a decoder (ffmpeg) is needed; the frame is published to the `video_preview`
-	 * feedback, which draws it as the button image.
-	 */
-	private startPreview(firstGrabDelayMs = 0): void {
-		this.stopPreview()
-		// The configuration only sets the initial state (see connect); the toggle action owns it at runtime.
-		if (!this.state.preview.active) return
-
-		const configured = Number(this.config.previewInterval)
-		const interval = Number.isFinite(configured) && configured > 0 ? Math.max(configured, 2000) : 10000
-
-		this.state.preview.mode = this.previewImageMode()
-		this.log(
-			'info',
-			`Preview: refresh every ${Math.round(interval / 1000)} s via ${resolveFfmpeg(this.config.ffmpegPath)} (${this.state.preview.mode})`,
-		)
-		if (firstGrabDelayMs > 0) {
-			// Let the device bring its RTSP server up before asking for a frame.
-			this.previewFirstGrabTimer = setTimeout(() => {
-				this.previewFirstGrabTimer = undefined
-				void this.refreshPreview()
-			}, firstGrabDelayMs)
-		} else {
-			void this.refreshPreview()
-		}
-		this.previewTimer = setInterval(() => {
-			void this.refreshPreview()
-		}, interval)
-	}
-
-	/** Turns the preview on or off. Turning it on starts the RTSP stream when the device is idle. */
-	async setPreviewActive(active: boolean): Promise<void> {
-		const preview = this.state.preview
-		if (preview.active === active) {
-			this.log('info', `Preview: already ${active ? 'on' : 'off'}`)
-			return
-		}
-
-		preview.active = active
-
-		if (!active) {
-			this.stopPreview()
-			this.applyPreviewFailure('preview turned off')
-			await this.releasePreviewStream()
-			this.log('info', 'Preview: turned off')
-			return
-		}
-
-		await this.ensurePreviewStream()
-		// The device needs a few seconds before its RTSP server answers.
-		this.startPreview(6000)
-		this.log('info', 'Preview: turned on')
-	}
-
-	async togglePreview(): Promise<void> {
-		await this.setPreviewActive(!this.state.preview.active)
-	}
-
-	/**
-	 * The preview needs the device RTSP server, which only runs while a stream is active. When the
-	 * device is idle the module starts the main RTSP stream itself and remembers that it did, so a
-	 * preview switch-off never stops a stream the user started for other reasons.
-	 */
-	private async ensurePreviewStream(): Promise<void> {
-		if (!this.streamingActive()) {
-			try {
-				// Starting a stream takes several seconds on this firmware, longer than the default timeout.
-				await this.api.call(
-					'APPS_SET_STREAMING_STATUS',
-					{ StreamNum: 1, EncoderNum: 0, StreamType: 0, Status: 1 },
-					30000,
-				)
-			} catch (error) {
-				this.log(
-					'warn',
-					`Preview: the RTSP start call did not answer cleanly (${error instanceof Error ? error.message : String(error)})`,
-				)
-			}
-
-			// The device can apply the start after the call returned or timed out, so the real state decides.
-			this.previewStartedStream = await this.waitForStreaming(true, 10000)
-			if (this.previewStartedStream) this.log('info', 'Preview: started the main RTSP stream for the preview')
-			else this.log('warn', 'Preview: the main RTSP stream did not start, frames will not arrive')
-			this.refreshSoon()
-		} else {
-			this.previewStartedStream = false
-		}
-
-		// Use the port the device actually serves RTSP on, when it reports one.
-		try {
-			const rtsp = await this.api.call('APPS_GET_RTSP_PROPERTY', { StreamNum: 1 })
-			const port = asNumber(rtsp['RtspPort'])
-			this.state.preview.rtspPort = port > 0 && port <= 65535 ? port : 0
-			if (this.state.preview.rtspPort > 0) {
-				this.log('debug', `Preview: device RTSP port is ${this.state.preview.rtspPort}`)
-			}
-		} catch (error) {
-			this.log(
-				'debug',
-				`Preview: RTSP properties unavailable (${error instanceof Error ? error.message : String(error)})`,
-			)
-		}
-	}
-
-	private async waitForStreaming(status: boolean, timeoutMs: number): Promise<boolean> {
-		const expected = status ? 1 : 0
-		const started = Date.now()
-
-		while (Date.now() - started < timeoutMs) {
-			try {
-				const current = await this.api.call('APPS_GET_STREAMING_STATUS', { StreamNum: 1 })
-				if (asNumber(current['Status']) === expected) return true
-			} catch {
-				// The device can be busy while it starts streaming; keep polling.
-			}
-			await new Promise((resolve) => setTimeout(resolve, 1000))
-		}
-
-		return false
-	}
-
-	/** Stops the stream, but only when the module started it for the preview. */
-	private async releasePreviewStream(): Promise<void> {
-		if (!this.previewStartedStream) return
-		this.previewStartedStream = false
-
-		try {
-			const current = await this.api.call('APPS_GET_STREAMING_STATUS', { StreamNum: 1 })
-			if (asNumber(current['Status']) !== 1) return
-			await this.api.call('APPS_SET_STREAMING_STATUS', {
-				StreamNum: 1,
-				EncoderNum: 0,
-				StreamType: asNumber(current['StreamType']),
-				Status: 0,
-			})
-			this.log('info', 'Preview: stopped the RTSP stream it had started')
-			this.refreshSoon()
-		} catch (error) {
-			this.log(
-				'warn',
-				`Preview: could not stop the RTSP stream (${error instanceof Error ? error.message : String(error)})`,
-			)
-		}
-	}
-
-	private stopPreview(): void {
-		if (this.previewTimer) {
-			clearInterval(this.previewTimer)
-			this.previewTimer = undefined
-		}
-		if (this.previewFirstGrabTimer) {
-			clearTimeout(this.previewFirstGrabTimer)
-			this.previewFirstGrabTimer = undefined
-		}
-	}
-
-	private previewImageMode(): PreviewImageMode {
-		return this.config?.previewImageMode === 'imageBuffer' ? 'imageBuffer' : 'png64'
-	}
-
-	/** True when the device runs a stream, which is what starts its RTSP server. */
-	private streamingActive(): boolean {
-		return this.state.streaming[1]?.status === 1 || this.state.streaming[2]?.status === 1
-	}
-
-	/**
-	 * Keeps the readable status of the preview up to date: the button shows this text instead of a
-	 * black square whenever there is no frame to draw.
-	 */
-	private updatePreviewStatus(): void {
-		const preview = this.state.preview
-		const status = previewStatusText({
-			enabled: preview.active,
-			ffmpegPresent: !preview.error.includes('ENOENT'),
-			streaming: this.streamingActive(),
-			signal: this.state.input.signal,
-			hasImage: !!preview.image || !!preview.rawImage,
-			error: preview.error,
-		})
-
-		if (status === preview.status) return
-		preview.status = status
-		UpdateVariableValues(this)
-		this.checkFeedbacks(
-			'video_preview',
-			'video_preview_tile',
-			'preview_active',
-			'preview_available',
-			'preview_unavailable',
-		)
-	}
-
-	async refreshPreview(): Promise<void> {
-		if (!this.state.preview.active || this.previewInFlight) return
-
-		this.previewInFlight = true
-		try {
-			const preview = this.state.preview
-			preview.mode = this.previewImageMode()
-
-			// The device only runs its RTSP server while streaming, so a grab would just wait for a
-			// connection that never comes: report it on the button instead.
-			if (!this.streamingActive()) {
-				this.applyPreviewFailure('no stream running on the device')
-				return
-			}
-
-			const host = this.config.host?.trim() || '127.0.0.1'
-			const port = preview.rtspPort || Number(this.config.previewRtspPort) || 554
-			const ffmpeg = resolveFfmpeg(this.config.ffmpegPath)
-			const result = await grabFrame(ffmpeg, `rtsp://${host}:${port}/live`, preview.mode)
-
-			const images = result.images
-			const rawImages = result.rawImages
-			if (images && images.length > 0) {
-				const [frame, ...tiles] = images
-				if (!preview.image) this.log('info', 'Preview: first frame received from the device stream')
-				preview.image = frame
-				preview.tiles = tiles
-				preview.rawImage = undefined
-				preview.rawTiles = []
-				preview.at = Date.now()
-				preview.lastOkAt = preview.at
-				preview.error = ''
-				this.updatePreviewStatus()
-			} else if (rawImages && rawImages.length > 0) {
-				const [frame, ...tiles] = rawImages
-				if (!preview.rawImage) this.log('info', 'Preview: first frame received from the device stream')
-				preview.image = ''
-				preview.tiles = []
-				preview.rawImage = frame
-				preview.rawTiles = tiles
-				preview.at = Date.now()
-				preview.lastOkAt = preview.at
-				preview.error = ''
-				this.updatePreviewStatus()
-			} else {
-				const error = result.error ?? 'no frame'
-				if (!preview.error) this.log('info', `Preview frame unavailable: ${error}`)
-				else this.log('debug', `Preview frame unavailable: ${error}`)
-				this.applyPreviewFailure(error)
-			}
-
-			UpdateVariableValues(this)
-			this.checkFeedbacks(
-				'video_preview',
-				'video_preview_tile',
-				'preview_active',
-				'preview_available',
-				'preview_unavailable',
-			)
-		} finally {
-			this.previewInFlight = false
-		}
-	}
-
-	/**
-	 * Drops the stale picture and stores the reason, so the buttons show the readable message rather
-	 * than the last frame or an empty black key. The status text itself is always derived in
-	 * updatePreviewStatus, so the button and the variables cannot disagree.
-	 */
-	private applyPreviewFailure(error: string): void {
-		const preview = this.state.preview
-		preview.image = ''
-		preview.tiles = []
-		preview.rawImage = undefined
-		preview.rawTiles = []
-		preview.at = Date.now()
-		preview.error = error
-		this.updatePreviewStatus()
-		UpdateVariableValues(this)
-		this.checkFeedbacks(
-			'video_preview',
-			'video_preview_tile',
-			'preview_active',
-			'preview_available',
-			'preview_unavailable',
-		)
-	}
-
 	async destroy(): Promise<void> {
 		this.stopPolling()
-		this.stopPreview()
 		if (this.refreshTimer) {
 			clearTimeout(this.refreshTimer)
 			this.refreshTimer = undefined
@@ -586,6 +282,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 
 				if (await this.waitForRecording(record, status, 4000)) {
 					this.applyRecordingState(record, status)
+					if (status === 0) await this.restoreOperationModeAfterRecord()
 					this.log('info', `${label}: done`)
 					return
 				}
@@ -594,6 +291,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			}
 
 			this.log('error', `${label}: the device kept its previous recording state`)
+			await this.restoreOperationModeAfterRecord()
 		} finally {
 			this.recordingCommandInFlight.delete(record)
 			this.recordingCommandTarget.delete(record)
@@ -607,50 +305,135 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		}
 	}
 
-	/** Switches the main encoder to OperationMode 2 (Record Only), like the device web UI does before starting a recording. */
-	private async ensureRecordOperationMode(): Promise<void> {
-		const current = await this.api.call('APPS_GET_ENCODER_PROPERTY', { EncoderNum: 0 })
+	/**
+	 * Writes an encoder property group, then checks that the device took it.
+	 *
+	 * The device silently drops an encoder write that arrives while the previous one is still being
+	 * applied: three writes sent together left the second value in place while all three answered
+	 * Return 0, so a quick press on another bitrate preset looked ignored. The write therefore runs
+	 * one at a time, behind any write still running, and is sent again once when the readback does
+	 * not show the requested value. `verifyKeys` names the keys to read back; an empty list skips
+	 * the check.
+	 *
+	 * The trailing part of the device web UI sequence is replayed afterwards, which is also what ends
+	 * the blinking front panel LEDs.
+	 */
+	async setEncoderGroup(encoder: number, patch: NvsParams, verifyKeys: string[] = []): Promise<void> {
+		await this.enqueueEncoderWrite(async () => {
+			try {
+				for (let attempt = 1; attempt <= 2; attempt += 1) {
+					const params = await readEncoderGroup(this.api, encoder, patch)
+					await this.api.call('APPS_SET_ENCODER_PROPERTY', params)
+					if (await this.encoderGroupApplied(encoder, patch, verifyKeys)) return
 
-		// The firmware expects the whole encoder property group in APPS_SET_ENCODER_PROPERTY,
-		// so every value is read back and written unchanged except OperationMode.
-		const keys = [
-			'Framerate',
-			'GOP',
-			'BitRate',
-			'Profile',
-			'Level',
-			'Entropy',
-			'Width',
-			'Height',
-			'AudioBitRate',
-			'ColorRange',
-			'CropX',
-			'CropY',
-			'CropW',
-			'CropH',
-			'VideoSource',
-			'AudioSource',
-			'BitrateMode',
-			'ProfileSetting',
-		]
+					this.log(
+						'warn',
+						`Encoder ${encoder}: the device did not apply ${verifyKeys.join(', ')}, writing it again`,
+					)
+				}
+
+				throw new Error(`the device did not apply ${verifyKeys.join(', ')}`)
+			} finally {
+				// The encoder write restarts the encoding stage, which leaves the front panel LEDs
+				// blinking until the device is told to stop that animation.
+				try {
+					await saveEncoderStateAndStopLed(this.api)
+				} catch (error) {
+					this.log(
+						'warn',
+						`Could not save the encoder state: ${error instanceof Error ? error.message : String(error)}`,
+					)
+				}
+				this.refreshSoon()
+			}
+		})
+	}
+
+	/** Runs encoder property work one item at a time, in the order the requests arrived. */
+	private enqueueEncoderWrite(task: () => Promise<void>): Promise<void> {
+		const queued = this.encoderWriteQueue.then(task, task)
+		// A failed write must not block the next one.
+		this.encoderWriteQueue = queued.catch(() => undefined)
+		return queued
+	}
+
+	/** True when the device really stored the patched values of the encoder group. */
+	private async encoderGroupApplied(encoder: number, patch: NvsParams, keys: string[]): Promise<boolean> {
+		if (keys.length === 0) return true
+
+		const current = await this.api.call('APPS_GET_ENCODER_PROPERTY', { EncoderNum: encoder })
+		return keys.every((key) => {
+			const expected = patch[key]
+			if (expected === undefined) return true
+			if (typeof expected === 'number') return asNumber(current[key], Number.NaN) === expected
+			return asString(current[key]) === String(expected).trim()
+		})
+	}
+
+	/** Current operation mode of the device, or null when it cannot be read. */
+	private async currentOperationMode(): Promise<number | null> {
+		try {
+			const response = await this.api.call('APPS_GET_OPERATION_MODE', {})
+			const mode = asNumber(response['OperationMode'], -1)
+			return mode >= 0 ? mode : null
+		} catch {
+			return null
+		}
+	}
+
+	/**
+	 * Writes the whole encoder property group with another operation mode, like the device web UI
+	 * does when it applies the Operation Mode page.
+	 */
+	private async writeOperationMode(mode: number): Promise<void> {
+		// The firmware expects the whole encoder property group in APPS_SET_ENCODER_PROPERTY, so the
+		// current group is read back and written back unchanged except OperationMode.
+		//
 		// DoneCheck: 1 is mandatory (measured on the NVS-33): without it the firmware answers
 		// Return 0 instantly but silently ignores OperationMode, so the encoder never switches
-		// to Record Only and the front REC LED stays white. With it the call takes ~2 s and
-		// APPS_GET_OPERATION_MODE confirms the switch. The web UI always sends DoneCheck: 1
-		// for a record start (set_encoder_property(..., 'record_start')).
-		const params: NvsParams = { EncoderNum: 0, OperationMode: 2, DoneCheck: 1 }
-		for (const key of keys) {
-			const value = current[key]
-			if (typeof value === 'number' || typeof value === 'boolean') params[key] = value
-			else if (typeof value === 'string' && value.trim() !== '') params[key] = value.trim()
+		// to Record Only and the front REC LED stays white. With it the call takes 8.5 s (it
+		// answers -5, which this firmware sends for a group it applied) and
+		// APPS_GET_OPERATION_MODE confirms the switch.
+		// The trailing record/stream save is left out here: it is not part of the web UI record
+		// sequence, which starts the recording right after the mode write.
+		await this.enqueueEncoderWrite(async () => {
+			const params = await readEncoderGroup(this.api, 0, { OperationMode: mode, DoneCheck: 1 })
+			await this.api.call('APPS_SET_ENCODER_PROPERTY', params)
+
+			// Verify the switch really happened: the firmware can answer success without applying it.
+			const check = await this.api.call('APPS_GET_OPERATION_MODE', {})
+			if (asNumber(check['OperationMode']) !== mode) {
+				throw new Error(`operation mode is ${asNumber(check['OperationMode'])}, expected ${mode}`)
+			}
+		})
+	}
+
+	/** Switches the main encoder to Record Only, remembering the mode to return to afterwards. */
+	private async ensureRecordOperationMode(): Promise<void> {
+		if (this.operationModeBeforeRecord === null) {
+			this.operationModeBeforeRecord = await this.currentOperationMode()
 		}
+		await this.writeOperationMode(2)
+	}
 
-		await this.api.call('APPS_SET_ENCODER_PROPERTY', params)
+	/**
+	 * Puts the device back into the mode it had before the recording. Measured on the NVS-33: the
+	 * encoder stays in Record Only afterwards, and in that mode the stream controls stay dead until
+	 * the mode is changed back, which is why streaming looked broken after a recording.
+	 */
+	private async restoreOperationModeAfterRecord(): Promise<void> {
+		const mode = this.operationModeBeforeRecord
+		this.operationModeBeforeRecord = null
+		if (mode === null || mode === 2) return
 
-		// Verify the switch really happened: the firmware can answer success without applying it.
-		const mode = await this.api.call('APPS_GET_OPERATION_MODE', {})
-		if (asNumber(mode['OperationMode']) !== 2) {
-			throw new Error(`operation mode is ${asNumber(mode['OperationMode'])}, expected 2 (Record Only)`)
+		try {
+			await this.writeOperationMode(mode)
+			this.log('info', `Operation mode restored to ${mode}`)
+		} catch (error) {
+			this.log(
+				'warn',
+				`Could not restore the operation mode ${mode}: ${error instanceof Error ? error.message : String(error)}`,
+			)
 		}
 	}
 
@@ -715,12 +498,9 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			return
 		}
 
-		// The configuration decides the initial state; the `preview_toggle` action changes it at runtime.
-		this.state.preview.active = this.config?.previewEnabled !== false
 		await this.readDeviceInfo()
 		await this.poll()
 		this.startPolling()
-		this.startPreview()
 	}
 
 	private startPolling(): void {
@@ -750,7 +530,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 
 	private async readOptional(fn: string, params: NvsParams = {}): Promise<NvsResponse | null> {
 		try {
-			return await this.api.call(fn, params)
+			return await this.api.callInBackground(fn, params)
 		} catch (error) {
 			this.log('debug', `${fn} unavailable: ${error instanceof Error ? error.message : String(error)}`)
 			return null
@@ -786,18 +566,13 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 				'recording_active',
 				'recording_any',
 				'video_source_is',
+				'encoder_bitrate_is',
 				'audio_source_is',
 				'signal_present',
 				'pgm_type_is',
 				'multiview_type_is',
 				'hls_preview_active',
 			)
-
-			// A finished stream keeps its last picture otherwise, which looks like a live feed.
-			if (!this.streamingActive() && (this.state.preview.image || this.state.preview.rawImage)) {
-				this.applyPreviewFailure('no stream running on the device')
-			}
-			this.updatePreviewStatus()
 		} catch (error) {
 			this.api.resetSession()
 			this.reportFailure(error)
@@ -810,7 +585,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		this.pollCount += 1
 
 		// The first call is the connection check: any network or login problem surfaces here.
-		const streamingMain = await this.api.call('APPS_GET_STREAMING_STATUS', { StreamNum: 1 })
+		const streamingMain = await this.api.callInBackground('APPS_GET_STREAMING_STATUS', { StreamNum: 1 })
 		this.state.streaming[1] = {
 			status: asNumber(streamingMain['Status']),
 			streamType: asNumber(streamingMain['StreamType']),

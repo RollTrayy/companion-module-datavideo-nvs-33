@@ -7,16 +7,12 @@ export type FeedbacksSchema = {
 	recording_active: { type: 'boolean'; options: { record: number } }
 	recording_any: { type: 'boolean'; options: Record<string, never> }
 	video_source_is: { type: 'boolean'; options: { source: number } }
+	encoder_bitrate_is: { type: 'boolean'; options: { encoder: number; bitrate: number } }
 	audio_source_is: { type: 'boolean'; options: { source: number } }
 	signal_present: { type: 'boolean'; options: Record<string, never> }
 	pgm_type_is: { type: 'boolean'; options: { pgmType: number } }
 	multiview_type_is: { type: 'boolean'; options: { multiviewType: number } }
 	hls_preview_active: { type: 'boolean'; options: Record<string, never> }
-	video_preview: { type: 'advanced'; options: Record<string, never> }
-	video_preview_tile: { type: 'advanced'; options: { tile: number } }
-	preview_active: { type: 'boolean'; options: Record<string, never> }
-	preview_available: { type: 'boolean'; options: Record<string, never> }
-	preview_unavailable: { type: 'boolean'; options: Record<string, never> }
 }
 
 const streamChoices = [
@@ -33,23 +29,16 @@ const recordChoices = [
 
 const videoSourceChoices = Object.entries(VIDEO_SOURCES).map(([id, label]) => ({ id: Number(id), label }))
 
+const encoderChoices = [
+	{ id: 0, label: 'Main encoder' },
+	{ id: 1, label: 'Sub encoder' },
+]
+
 const audioSourceChoices = Object.entries(AUDIO_SOURCES).map(([id, label]) => ({ id: Number(id), label }))
 
 const pgmTypeChoices = Object.entries(PGM_TYPES).map(([id, label]) => ({ id: Number(id), label }))
 
 const multiviewChoices = Object.entries(MULTIVIEW_TYPES).map(([id, label]) => ({ id: Number(id), label }))
-
-const tileChoices = [
-	{ id: 1, label: '1 (top left)' },
-	{ id: 2, label: '2 (top middle)' },
-	{ id: 3, label: '3 (top right)' },
-	{ id: 4, label: '4 (middle left)' },
-	{ id: 5, label: '5 (centre)' },
-	{ id: 6, label: '6 (middle right)' },
-	{ id: 7, label: '7 (bottom left)' },
-	{ id: 8, label: '8 (bottom middle)' },
-	{ id: 9, label: '9 (bottom right)' },
-]
 
 export function UpdateFeedbacks(self: ModuleInstance): void {
 	self.setFeedbackDefinitions({
@@ -87,6 +76,16 @@ export function UpdateFeedbacks(self: ModuleInstance): void {
 			options: [],
 			callback: () => self.state.recording[1].status === 1 || self.state.recording[2].status === 1,
 		},
+		encoder_bitrate_is: {
+			name: 'Encoder bitrate is (kbps)',
+			type: 'boolean',
+			defaultStyle: { bgcolor: 0x0000ff, color: 0xffffff },
+			options: [
+				{ id: 'encoder', type: 'dropdown', label: 'Encoder', choices: encoderChoices, default: 0 },
+				{ id: 'bitrate', type: 'number', label: 'Bitrate (kbps)', default: 4000, min: 44, max: 65536 },
+			],
+			callback: (feedback) => self.state.encoder[feedback.options.encoder]?.bitrate === feedback.options.bitrate,
+		},
 		video_source_is: {
 			name: 'Video input is selected',
 			type: 'boolean',
@@ -123,75 +122,6 @@ export function UpdateFeedbacks(self: ModuleInstance): void {
 				{ id: 'multiviewType', type: 'dropdown', label: 'Monitor output', choices: multiviewChoices, default: 0 },
 			],
 			callback: (feedback) => self.state.multiview.type === feedback.options.multiviewType,
-		},
-		video_preview: {
-			name: 'Video preview (one RTSP frame)',
-			type: 'advanced',
-			options: [],
-			affectedProperties: ['png64', 'imageBuffer', 'text', 'size', 'color', 'bgcolor', 'alignment'],
-			callback: () => {
-				const preview = self.state.preview
-				if (preview.mode === 'imageBuffer' && preview.rawImage) {
-					return {
-						imageBuffer: preview.rawImage.base64,
-						imageBufferEncoding: { pixelFormat: 'RGB' },
-						imageBufferPosition: { x: 0, y: 0, width: preview.rawImage.width, height: preview.rawImage.height },
-					}
-				}
-				if (preview.image) return { png64: preview.image }
-				// No frame: show a readable message instead of a silent black square.
-				return { text: preview.status, size: '14', color: 0xffffff, bgcolor: 0x333333, alignment: 'center:center' }
-			},
-		},
-		video_preview_tile: {
-			name: 'Video preview: one tile of the 3x3 grid',
-			type: 'advanced',
-			options: [
-				{
-					id: 'tile',
-					type: 'dropdown',
-					label: 'Tile (left to right, top to bottom)',
-					choices: tileChoices,
-					default: 1,
-				},
-			],
-			affectedProperties: ['png64', 'imageBuffer', 'text', 'size', 'color', 'bgcolor', 'alignment'],
-			callback: (feedback) => {
-				const preview = self.state.preview
-				const index = Number(feedback.options.tile) - 1
-				if (preview.mode === 'imageBuffer' && preview.rawTiles[index]) {
-					const tile = preview.rawTiles[index]
-					return {
-						imageBuffer: tile.base64,
-						imageBufferEncoding: { pixelFormat: 'RGB' },
-						imageBufferPosition: { x: 0, y: 0, width: tile.width, height: tile.height },
-					}
-				}
-				const image = preview.tiles[index]
-				if (image) return { png64: image }
-				return { text: preview.status, size: '14', color: 0xffffff, bgcolor: 0x333333, alignment: 'center:center' }
-			},
-		},
-		preview_active: {
-			name: 'Video preview is switched on',
-			type: 'boolean',
-			defaultStyle: { bgcolor: 0x00aa00, color: 0xffffff },
-			options: [],
-			callback: () => self.state.preview.active,
-		},
-		preview_available: {
-			name: 'Video preview has a frame',
-			type: 'boolean',
-			defaultStyle: { bgcolor: 0x00ff00, color: 0x000000 },
-			options: [],
-			callback: () => !!self.state.preview.image || !!self.state.preview.rawImage,
-		},
-		preview_unavailable: {
-			name: 'Video preview is unavailable (no frame)',
-			type: 'boolean',
-			defaultStyle: { bgcolor: 0xff9900, color: 0x000000 },
-			options: [],
-			callback: () => !self.state.preview.image && !self.state.preview.rawImage,
 		},
 		hls_preview_active: {
 			name: 'HLS preview is enabled',

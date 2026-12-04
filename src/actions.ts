@@ -1,6 +1,7 @@
 import { InstanceStatus } from '@companion-module/base'
 import type ModuleInstance from './main.js'
-import { asNumber } from './nvs.js'
+import { asNumber, saveEncoderStateAndStopLed } from './nvs.js'
+import type { NvsParams } from './nvs.js'
 import {
 	AUDIO_SOURCES,
 	ENCODER_PROFILES,
@@ -15,7 +16,6 @@ export type ActionsSchema = {
 	streaming_start: { options: { stream: number; streamType: number } }
 	streaming_stop: { options: { stream: number } }
 	streaming_toggle: { options: { stream: number; streamType: number } }
-	preview_toggle: { options: Record<string, never> }
 	encoder_set_bitrate: { options: { encoder: number; bitrate: number } }
 	encoder_set_resolution: { options: { encoder: number; width: number; height: number } }
 	encoder_set_framerate: { options: { encoder: number; framerate: number } }
@@ -144,25 +144,6 @@ const platformChoices = [
 	{ id: 6, label: 'Facebook' },
 ]
 
-const ENCODER_WRITABLE_KEYS = [
-	'Framerate',
-	'GOP',
-	'BitRate',
-	'Profile',
-	'Level',
-	'Entropy',
-	'Width',
-	'Height',
-	'AudioBitrate',
-	'CropX',
-	'CropY',
-	'CropWidth',
-	'CropHeight',
-	'CropW',
-	'CropH',
-	'ColorRange',
-]
-
 // The firmware only accepts these keys in APPS_SET_RECORD_PROPERTY.
 const RECORD_WRITABLE_KEYS = ['FileName', 'FileSize', 'LoopRecord']
 
@@ -195,6 +176,157 @@ function hexColor(value: number): string {
 	return (Math.max(0, Math.trunc(value)) & 0xffffff).toString(16).padStart(6, '0')
 }
 
+/**
+ * Runs a device command without blocking Companion. An action callback has to answer within a
+ * second, while a command waits for the poll in flight and then takes 1 to 3 s on the device (a
+ * source switch or an encoder write), so the callback returns at once and a failure is reported
+ * in the module log instead of appearing as "Call timed out".
+ */
+function send(self: ModuleInstance, label: string, task: () => Promise<void>): void {
+	void task().catch((error: unknown) => {
+		self.log('error', label + ': ' + (error instanceof Error ? error.message : String(error)))
+	})
+}
+
+/**
+ * Changes the video input the way the device web UI does (Operation page, Apply button). The web
+ * UI replays the whole encoder property group through APPS_SET_ENCODER_PROPERTY, and the number of
+ * writes depends on the current operation mode (Operation_setting.js, set_operation(2)):
+ * - Stream and Record (mode 0): first the sub encoder with DoneCheck 0, then the main encoder with
+ *   DoneCheck 1 (dualMode_save).
+ * - Stream Only (mode 1) and Record Only (mode 2): a single write on the main encoder (EncoderNum
+ *   0) with DoneCheck 1 (stream_save / record_save).
+ * After the encoder write the page also saves the stream and/or record status with Status 2, and
+ * those trailing writes are part of the sequence replayed here.
+ *
+ * Measured on the NVS-33: the documented APPS_SET_VIDEO_SOURCE command changes the input reported by
+ * the web interface but leaves the front panel INPUT LEDs on the previous source, while this
+ * encoder-group write moves them. The committing write takes about 19 s, so the client gives it a
+ * long timeout and tolerates the -5 code this firmware sends for an applied group.
+ */
+/**
+ * One encoder-group write of the web UI Apply request. The firmware is sensitive to the key set, so
+ * the frame carries every key the web UI sends (including ColorRange and the Crop group the read may
+ * not return), and the values it sends as strings stay strings here. The sub encoder gets BitRate
+ * null (it has no bitrate of its own, as captured from the device).
+ */
+function sourceSwitchFrame(
+	current: Record<string, unknown>,
+	encoder: number,
+	values: { source: number; audioSource: number; operationMode: number; bitrateMode: number },
+	doneCheck: number,
+): NvsParams {
+	return {
+		EncoderNum: encoder,
+		Framerate: String(asNumber(current['Framerate'])),
+		GOP: String(asNumber(current['GOP'])),
+		BitRate: encoder === 0 ? asNumber(current['BitRate']) : null,
+		Profile: String(asNumber(current['Profile'])),
+		Width: asNumber(current['Width']),
+		Height: asNumber(current['Height']),
+		AudioBitRate: String(asNumber(current['AudioBitRate'])),
+		ColorRange: asNumber(current['ColorRange']),
+		CropX: asNumber(current['CropX']),
+		CropY: asNumber(current['CropY']),
+		CropW: asNumber(current['CropW']),
+		CropH: asNumber(current['CropH']),
+		VideoSource: String(values.source),
+		AudioSource: String(values.audioSource),
+		OperationMode: values.operationMode,
+		BitrateMode: String(values.bitrateMode),
+		// The last write of the sequence commits the pending settings.
+		DoneCheck: doneCheck,
+	}
+}
+
+async function writeVideoSource(self: ModuleInstance, source: number): Promise<void> {
+	const audioSource = asNumber((await self.api.call('APPS_GET_AUDIO_SOURCE'))['AudioSource'], 0)
+	const operationMode = asNumber((await self.api.call('APPS_GET_OPERATION_MODE'))['OperationMode'], 0)
+
+	// The web UI sends the current bitrate mode back with every apply. Writing it has no effect on
+	// this firmware (measured), so the web UI default 0 is used when the value cannot be read.
+	let bitrateMode = 0
+	try {
+		const defaults = await self.api.call('APPS_GET_DEFAULT_SETTINGS', { OperationMode: operationMode })
+		const value = defaults['bitrate_mode']
+		if (typeof value === 'number') bitrateMode = value
+	} catch {
+		// Older firmware does not answer this command; the frame keeps the default value.
+	}
+
+	const values = { source, audioSource, operationMode, bitrateMode }
+	const writes: { encoder: number; doneCheck: number }[] =
+		operationMode === 0
+			? [
+					{ encoder: 1, doneCheck: 0 },
+					{ encoder: 0, doneCheck: 1 },
+				]
+			: [{ encoder: 0, doneCheck: 1 }]
+
+	for (const { encoder, doneCheck } of writes) {
+		const current = await self.api.call('APPS_GET_ENCODER_PROPERTY', { EncoderNum: encoder })
+		const params = sourceSwitchFrame(current, encoder, values, doneCheck)
+		self.log('debug', `Input: encoder ${encoder} writable group ${JSON.stringify(params)}`)
+		await self.api.call('APPS_SET_ENCODER_PROPERTY', params)
+	}
+
+	// The web UI then saves the stream and/or record status (Status 2) for the modes that use them,
+	// and stops the front panel LED animation.
+	await saveEncoderStateAndStopLed(self.api)
+}
+
+/** Switches the video input and checks that the device really moved to it. */
+async function applyVideoSource(self: ModuleInstance, source: number): Promise<void> {
+	await writeVideoSource(self, source)
+
+	const after = await self.api.call('APPS_GET_VIDEO_SOURCE')
+	const applied = asNumber(after['VideoSource'], -1)
+	if (applied !== source) {
+		throw new Error(`the device kept input ${applied} instead of ${source}`)
+	}
+}
+
+/**
+ * Serialises the slow input change: a press while one is running only records the requested input,
+ * and the last request is applied as soon as the running one finishes (a repeating button or a
+ * held X-Keys key would otherwise stack 20 s sequences under the device lock). A request is only
+ * dropped when it asks for the input that is already being applied.
+ */
+async function requestVideoSource(self: ModuleInstance, source: number): Promise<void> {
+	if (self.sourceCommandInFlight) {
+		if (self.pendingSourceRequest === null && source === self.sourceCommandTarget) {
+			self.log('info', `Input: source ${source} is already being applied, press ignored`)
+			return
+		}
+
+		self.pendingSourceRequest = source
+		self.log('info', `Input: source ${source} queued until the running change finishes`)
+		return
+	}
+
+	self.sourceCommandInFlight = true
+	try {
+		let next: number | null = source
+		while (next !== null) {
+			self.pendingSourceRequest = null
+			self.sourceCommandTarget = next
+			try {
+				await applyVideoSource(self, next)
+				self.log('info', `Input: source set to ${next}`)
+				self.log('debug', 'Input: written with the two-step encoder group of the device web UI')
+				self.refreshSoon()
+			} catch (error) {
+				// Keep the loop alive so a request queued meanwhile is still applied.
+				self.log('error', `Input: source ${next} failed: ${error instanceof Error ? error.message : String(error)}`)
+			}
+			next = self.pendingSourceRequest
+		}
+	} finally {
+		self.sourceCommandInFlight = false
+		self.sourceCommandTarget = null
+	}
+}
+
 export function UpdateActions(self: ModuleInstance): void {
 	self.setActionDefinitions({
 		streaming_start: {
@@ -204,30 +336,36 @@ export function UpdateActions(self: ModuleInstance): void {
 				{ id: 'stream', type: 'dropdown', label: 'Stream', choices: streamChoices, default: 1 },
 				{ id: 'streamType', type: 'dropdown', label: 'Protocol', choices: streamTypeChoices, default: 1 },
 			],
-			callback: async (event) => {
-				const stream = event.options.stream
-				await self.api.call('APPS_SET_STREAMING_STATUS', {
-					StreamNum: stream,
-					EncoderNum: encoderForStream(stream),
-					StreamType: event.options.streamType,
-					Status: 1,
+			callback: (event) => {
+				send(self, 'streaming_start', async () => {
+					const stream = event.options.stream
+					await self.api.call('APPS_SET_STREAMING_STATUS', {
+						StreamNum: stream,
+						EncoderNum: encoderForStream(stream),
+						StreamType: event.options.streamType,
+						Status: 1,
+					})
+					self.log('info', `Streaming ${stream}: start: done (protocol ${event.options.streamType})`)
+					self.refreshSoon()
 				})
-				self.refreshSoon()
 			},
 		},
 		streaming_stop: {
 			name: 'Streaming: Stop',
 			options: [{ id: 'stream', type: 'dropdown', label: 'Stream', choices: streamChoices, default: 1 }],
-			callback: async (event) => {
-				const stream = event.options.stream
-				const current = await self.api.call('APPS_GET_STREAMING_STATUS', { StreamNum: stream })
-				await self.api.call('APPS_SET_STREAMING_STATUS', {
-					StreamNum: stream,
-					EncoderNum: encoderForStream(stream),
-					StreamType: asNumber(current['StreamType']),
-					Status: 0,
+			callback: (event) => {
+				send(self, 'streaming_stop', async () => {
+					const stream = event.options.stream
+					const current = await self.api.call('APPS_GET_STREAMING_STATUS', { StreamNum: stream })
+					await self.api.call('APPS_SET_STREAMING_STATUS', {
+						StreamNum: stream,
+						EncoderNum: encoderForStream(stream),
+						StreamType: asNumber(current['StreamType']),
+						Status: 0,
+					})
+					self.log('info', `Streaming ${stream}: stop: done`)
+					self.refreshSoon()
 				})
-				self.refreshSoon()
 			},
 		},
 		streaming_toggle: {
@@ -243,43 +381,36 @@ export function UpdateActions(self: ModuleInstance): void {
 					default: 1,
 				},
 			],
-			callback: async (event) => {
-				const stream = event.options.stream
-				const current = await self.api.call('APPS_GET_STREAMING_STATUS', { StreamNum: stream })
-				const isStreaming = asNumber(current['Status']) === 1
-				await self.api.call('APPS_SET_STREAMING_STATUS', {
-					StreamNum: stream,
-					EncoderNum: encoderForStream(stream),
-					StreamType: isStreaming ? asNumber(current['StreamType']) : event.options.streamType,
-					Status: isStreaming ? 0 : 1,
+			callback: (event) => {
+				send(self, 'streaming_toggle', async () => {
+					const stream = event.options.stream
+					const current = await self.api.call('APPS_GET_STREAMING_STATUS', { StreamNum: stream })
+					const isStreaming = asNumber(current['Status']) === 1
+					await self.api.call('APPS_SET_STREAMING_STATUS', {
+						StreamNum: stream,
+						EncoderNum: encoderForStream(stream),
+						StreamType: isStreaming ? asNumber(current['StreamType']) : event.options.streamType,
+						Status: isStreaming ? 0 : 1,
+					})
+					self.log('info', `Streaming ${stream}: ${isStreaming ? 'stop' : 'start'}: done`)
+					self.refreshSoon()
 				})
-				self.refreshSoon()
 			},
 		},
-		preview_toggle: {
-			name: 'Video preview: Toggle',
-			description:
-				'Switches the video preview on or off. On: starts the main RTSP stream when the device is idle, so a frame can be grabbed. Off: stops the preview, and stops that stream only if the module started it.',
-			options: [],
-			callback: async () => {
-				await self.togglePreview()
-			},
-		},
-		encoder_set_bitrate: {
+			encoder_set_bitrate: {
 			name: 'Encoder: Set video bitrate',
 			options: [
 				{ id: 'encoder', type: 'dropdown', label: 'Encoder', choices: encoderChoices, default: 0 },
 				{ id: 'bitrate', type: 'number', label: 'Bitrate (kbps)', default: 4000, min: 44, max: 65536 },
 			],
-			callback: async (event) => {
-				await self.api.setWithMerge(
-					'APPS_GET_ENCODER_PROPERTY',
-					{ EncoderNum: event.options.encoder },
-					'APPS_SET_ENCODER_PROPERTY',
-					ENCODER_WRITABLE_KEYS,
-					{ BitRate: event.options.bitrate },
-				)
-				self.refreshSoon()
+			callback: (event) => {
+				send(self, 'encoder_set_bitrate', async () => {
+					await self.setEncoderGroup(
+						event.options.encoder,
+						{ BitRate: event.options.bitrate, DoneCheck: 1 },
+						['BitRate'],
+					)
+				})
 			},
 		},
 		encoder_set_resolution: {
@@ -289,15 +420,14 @@ export function UpdateActions(self: ModuleInstance): void {
 				{ id: 'width', type: 'number', label: 'Width (px)', default: 1920, min: 128, max: 1920, step: 2 },
 				{ id: 'height', type: 'number', label: 'Height (px)', default: 1080, min: 64, max: 1080, step: 2 },
 			],
-			callback: async (event) => {
-				await self.api.setWithMerge(
-					'APPS_GET_ENCODER_PROPERTY',
-					{ EncoderNum: event.options.encoder },
-					'APPS_SET_ENCODER_PROPERTY',
-					ENCODER_WRITABLE_KEYS,
-					{ Width: event.options.width, Height: event.options.height },
-				)
-				self.refreshSoon()
+			callback: (event) => {
+				send(self, 'encoder_set_resolution', async () => {
+					await self.setEncoderGroup(event.options.encoder, {
+						Width: event.options.width,
+						Height: event.options.height,
+						DoneCheck: 1,
+					})
+				})
 			},
 		},
 		encoder_set_framerate: {
@@ -306,15 +436,13 @@ export function UpdateActions(self: ModuleInstance): void {
 				{ id: 'encoder', type: 'dropdown', label: 'Encoder', choices: encoderChoices, default: 0 },
 				{ id: 'framerate', type: 'number', label: 'Frame rate (fps)', default: 30, min: 1, max: 60 },
 			],
-			callback: async (event) => {
-				await self.api.setWithMerge(
-					'APPS_GET_ENCODER_PROPERTY',
-					{ EncoderNum: event.options.encoder },
-					'APPS_SET_ENCODER_PROPERTY',
-					ENCODER_WRITABLE_KEYS,
-					{ Framerate: event.options.framerate },
-				)
-				self.refreshSoon()
+			callback: (event) => {
+				send(self, 'encoder_set_framerate', async () => {
+					await self.setEncoderGroup(event.options.encoder, {
+						Framerate: event.options.framerate,
+						DoneCheck: 1,
+					})
+				})
 			},
 		},
 		encoder_set_gop: {
@@ -323,15 +451,10 @@ export function UpdateActions(self: ModuleInstance): void {
 				{ id: 'encoder', type: 'dropdown', label: 'Encoder', choices: encoderChoices, default: 0 },
 				{ id: 'gop', type: 'number', label: 'GOP length', default: 30, min: 1, max: 255 },
 			],
-			callback: async (event) => {
-				await self.api.setWithMerge(
-					'APPS_GET_ENCODER_PROPERTY',
-					{ EncoderNum: event.options.encoder },
-					'APPS_SET_ENCODER_PROPERTY',
-					ENCODER_WRITABLE_KEYS,
-					{ GOP: event.options.gop },
-				)
-				self.refreshSoon()
+			callback: (event) => {
+				send(self, 'encoder_set_gop', async () => {
+					await self.setEncoderGroup(event.options.encoder, { GOP: event.options.gop, DoneCheck: 1 })
+				})
 			},
 		},
 		encoder_set_profile: {
@@ -340,15 +463,10 @@ export function UpdateActions(self: ModuleInstance): void {
 				{ id: 'encoder', type: 'dropdown', label: 'Encoder', choices: encoderChoices, default: 0 },
 				{ id: 'profile', type: 'dropdown', label: 'Profile', choices: profileChoices, default: 2 },
 			],
-			callback: async (event) => {
-				await self.api.setWithMerge(
-					'APPS_GET_ENCODER_PROPERTY',
-					{ EncoderNum: event.options.encoder },
-					'APPS_SET_ENCODER_PROPERTY',
-					ENCODER_WRITABLE_KEYS,
-					{ Profile: event.options.profile },
-				)
-				self.refreshSoon()
+			callback: (event) => {
+				send(self, 'encoder_set_profile', async () => {
+					await self.setEncoderGroup(event.options.encoder, { Profile: event.options.profile, DoneCheck: 1 })
+				})
 			},
 		},
 		encoder_set_audio_bitrate: {
@@ -357,15 +475,15 @@ export function UpdateActions(self: ModuleInstance): void {
 				{ id: 'encoder', type: 'dropdown', label: 'Encoder', choices: encoderChoices, default: 0 },
 				{ id: 'bitrate', type: 'number', label: 'Audio bitrate (kbps)', default: 128, min: 32, max: 384 },
 			],
-			callback: async (event) => {
-				await self.api.setWithMerge(
-					'APPS_GET_ENCODER_PROPERTY',
-					{ EncoderNum: event.options.encoder },
-					'APPS_SET_ENCODER_PROPERTY',
-					ENCODER_WRITABLE_KEYS,
-					{ AudioBitrate: event.options.bitrate },
-				)
-				self.refreshSoon()
+			callback: (event) => {
+				send(self, 'encoder_set_audio_bitrate', async () => {
+					// The firmware spells this key with a capital R (checked on the device);
+					// "AudioBitrate" is accepted silently but never applied.
+					await self.setEncoderGroup(event.options.encoder, {
+						AudioBitRate: event.options.bitrate,
+						DoneCheck: 1,
+					})
+				})
 			},
 		},
 		rtsp_set_property: {
@@ -380,22 +498,24 @@ export function UpdateActions(self: ModuleInstance): void {
 				{ id: 'streamName', type: 'textinput', label: 'Stream name', default: 'session0.mpg' },
 				{ id: 'multicast', type: 'checkbox', label: 'Multicast', default: false },
 			],
-			callback: async (event) => {
-				await self.api.setWithMerge(
-					'APPS_GET_RTSP_PROPERTY',
-					{ StreamNum: event.options.stream },
-					'APPS_SET_RTSP_PROPERTY',
-					RTSP_WRITABLE_KEYS,
-					{
-						RtspPort: event.options.port,
-						RtspPortHttp: event.options.httpPort,
-						RtspAccount: event.options.account,
-						RtspPassword: event.options.password,
-						RtspStreamName: event.options.streamName,
-						Multicast: event.options.multicast ? 1 : 0,
-					},
-				)
-				self.refreshSoon()
+			callback: (event) => {
+				send(self, 'rtsp_set_property', async () => {
+					await self.api.setWithMerge(
+						'APPS_GET_RTSP_PROPERTY',
+						{ StreamNum: event.options.stream },
+						'APPS_SET_RTSP_PROPERTY',
+						RTSP_WRITABLE_KEYS,
+						{
+							RtspPort: event.options.port,
+							RtspPortHttp: event.options.httpPort,
+							RtspAccount: event.options.account,
+							RtspPassword: event.options.password,
+							RtspStreamName: event.options.streamName,
+							Multicast: event.options.multicast ? 1 : 0,
+						},
+					)
+					self.refreshSoon()
+				})
 			},
 		},
 		rtmp_set_publish: {
@@ -408,20 +528,22 @@ export function UpdateActions(self: ModuleInstance): void {
 				{ id: 'account', type: 'textinput', label: 'Account (optional)', default: '', useVariables: true },
 				{ id: 'password', type: 'textinput', label: 'Password (optional)', default: '', useVariables: true },
 			],
-			callback: async (event) => {
-				await self.api.setWithMerge(
-					'APPS_GET_RTMP_PROPERTY',
-					{ StreamNum: event.options.stream },
-					'APPS_SET_RTMP_PROPERTY',
-					RTMP_WRITABLE_KEYS,
-					{
-						RtmpUrl: event.options.url,
-						RtmpStreamName: event.options.streamName,
-						RtmpAccount: event.options.account,
-						RtmpPassword: event.options.password,
-					},
-				)
-				self.refreshSoon()
+			callback: (event) => {
+				send(self, 'rtmp_set_publish', async () => {
+					await self.api.setWithMerge(
+						'APPS_GET_RTMP_PROPERTY',
+						{ StreamNum: event.options.stream },
+						'APPS_SET_RTMP_PROPERTY',
+						RTMP_WRITABLE_KEYS,
+						{
+							RtmpUrl: event.options.url,
+							RtmpStreamName: event.options.streamName,
+							RtmpAccount: event.options.account,
+							RtmpPassword: event.options.password,
+						},
+					)
+					self.refreshSoon()
+				})
 			},
 		},
 		ts_set_url: {
@@ -431,12 +553,14 @@ export function UpdateActions(self: ModuleInstance): void {
 				{ id: 'stream', type: 'dropdown', label: 'Stream', choices: streamChoices, default: 1 },
 				{ id: 'url', type: 'textinput', label: 'TS URL', default: 'udp://239.0.0.1:1234', useVariables: true },
 			],
-			callback: async (event) => {
-				await self.api.call('APPS_SET_TS_PROPERTY', {
-					StreamNum: event.options.stream,
-					TsUrl: event.options.url,
+			callback: (event) => {
+				send(self, 'ts_set_url', async () => {
+					await self.api.call('APPS_SET_TS_PROPERTY', {
+						StreamNum: event.options.stream,
+						TsUrl: event.options.url,
+					})
+					self.refreshSoon()
 				})
-				self.refreshSoon()
 			},
 		},
 		hls_set_video_only: {
@@ -445,56 +569,68 @@ export function UpdateActions(self: ModuleInstance): void {
 				{ id: 'stream', type: 'dropdown', label: 'Stream', choices: streamChoices, default: 1 },
 				{ id: 'videoOnly', type: 'checkbox', label: 'Video only (no audio)', default: false },
 			],
-			callback: async (event) => {
-				await self.api.call('APPS_SET_HLS_PROPERTY', {
-					StreamNum: event.options.stream,
-					HLSVideoOnly: event.options.videoOnly ? 1 : 0,
+			callback: (event) => {
+				send(self, 'hls_set_video_only', async () => {
+					await self.api.call('APPS_SET_HLS_PROPERTY', {
+						StreamNum: event.options.stream,
+						HLSVideoOnly: event.options.videoOnly ? 1 : 0,
+					})
+					self.refreshSoon()
 				})
-				self.refreshSoon()
 			},
 		},
 		hls_preview_set: {
 			name: 'HLS: Enable or disable preview',
 			options: [{ id: 'enabled', type: 'checkbox', label: 'HLS preview enabled', default: true }],
-			callback: async (event) => {
-				await self.api.call('SYSTEM_SET_HLS_PREVIEW', { HLSPreviewEnable: event.options.enabled ? 1 : 0 })
-				self.refreshSoon()
+			callback: (event) => {
+				send(self, 'hls_preview_set', async () => {
+					await self.api.call('SYSTEM_SET_HLS_PREVIEW', { HLSPreviewEnable: event.options.enabled ? 1 : 0 })
+					self.refreshSoon()
+				})
 			},
 		},
 		srt_set_port: {
 			name: 'SRT: Set listener port',
 			description: 'Sets the SRT listener port (models with SRT support).',
 			options: [{ id: 'port', type: 'number', label: 'SRT port', default: 9001, min: 1, max: 65535 }],
-			callback: async (event) => {
-				await self.api.call('APPS_SET_SRT_PROPERTY', { SrtPort: event.options.port })
-				self.refreshSoon()
+			callback: (event) => {
+				send(self, 'srt_set_port', async () => {
+					await self.api.call('APPS_SET_SRT_PROPERTY', { SrtPort: event.options.port })
+					self.refreshSoon()
+				})
 			},
 		},
 		streaming_logout: {
 			name: 'Streaming: Unlink YouTube / Facebook',
 			description: 'Logs the device out of a linked streaming platform.',
 			options: [{ id: 'platform', type: 'dropdown', label: 'Platform', choices: platformChoices, default: 5 }],
-			callback: async (event) => {
-				await self.api.call(event.options.platform === 6 ? 'APPS_SET_FACEBOOK_LOGOUT' : 'APPS_SET_YOUTUBE_LOGOUT')
-				self.refreshSoon()
+			callback: (event) => {
+				send(self, 'streaming_logout', async () => {
+					await self.api.call(event.options.platform === 6 ? 'APPS_SET_FACEBOOK_LOGOUT' : 'APPS_SET_YOUTUBE_LOGOUT')
+					self.refreshSoon()
+				})
 			},
 		},
 		youtube_connect: {
 			name: 'Streaming: Link YouTube account',
 			description: 'Asks the device to open a YouTube linking session (multi-channel models).',
 			options: [],
-			callback: async () => {
-				await self.api.call('APPS_CHANGE_RTMP_DEVICE', { StreamNum: 1, StreamType: 11 })
-				self.refreshSoon()
+			callback: () => {
+				send(self, 'youtube_connect', async () => {
+					await self.api.call('APPS_CHANGE_RTMP_DEVICE', { StreamNum: 1, StreamType: 11 })
+					self.refreshSoon()
+				})
 			},
 		},
 		facebook_connect: {
 			name: 'Streaming: Link Facebook account',
 			description: 'Asks the device to open a Facebook linking session (multi-channel models).',
 			options: [],
-			callback: async () => {
-				await self.api.call('APPS_CHANGE_RTMP_DEVICE', { StreamNum: 1, StreamType: 12 })
-				self.refreshSoon()
+			callback: () => {
+				send(self, 'facebook_connect', async () => {
+					await self.api.call('APPS_CHANGE_RTMP_DEVICE', { StreamNum: 1, StreamType: 12 })
+					self.refreshSoon()
+				})
 			},
 		},
 		record_start: {
@@ -527,26 +663,29 @@ export function UpdateActions(self: ModuleInstance): void {
 				{ id: 'fileName', type: 'textinput', label: 'File name', default: 'NVS33', useVariables: true },
 				{ id: 'fileSize', type: 'dropdown', label: 'Split size', choices: recordFileSizeChoices, default: 4096 },
 			],
-			callback: async (event) => {
-				await self.api.setWithMerge(
-					'APPS_GET_RECORD_PROPERTY',
-					{ RecordNum: event.options.record },
-					'APPS_SET_RECORD_PROPERTY',
-					RECORD_WRITABLE_KEYS,
-					{
-						FileName: event.options.fileName,
-						FileSize: event.options.fileSize,
-					},
-				)
-				self.refreshSoon()
+			callback: (event) => {
+				send(self, 'record_set_property', async () => {
+					await self.api.setWithMerge(
+						'APPS_GET_RECORD_PROPERTY',
+						{ RecordNum: event.options.record },
+						'APPS_SET_RECORD_PROPERTY',
+						RECORD_WRITABLE_KEYS,
+						{
+							FileName: event.options.fileName,
+							FileSize: event.options.fileSize,
+						},
+					)
+					self.refreshSoon()
+				})
 			},
 		},
 		video_source_set: {
 			name: 'Input: Select video source',
 			options: [{ id: 'source', type: 'dropdown', label: 'Video source', choices: videoSourceChoices, default: 6 }],
-			callback: async (event) => {
-				await self.api.call('APPS_SET_VIDEO_SOURCE', { VideoSource: event.options.source })
-				self.refreshSoon()
+			callback: (event) => {
+				send(self, 'video_source_set', async () => {
+					await requestVideoSource(self, event.options.source)
+				})
 			},
 		},
 		video_source_set_ip_stream: {
@@ -558,47 +697,56 @@ export function UpdateActions(self: ModuleInstance): void {
 				{ id: 'account', type: 'textinput', label: 'Account (optional)', default: '', useVariables: true },
 				{ id: 'password', type: 'textinput', label: 'Password (optional)', default: '', useVariables: true },
 			],
-			callback: async (event) => {
-				await self.api.call('APPS_SET_VIDEO_SOURCE', {
-					VideoSource: 8,
-					SourceUrl: event.options.url,
-					Protocol: event.options.protocol,
-					Account: event.options.account,
-					Password: event.options.password,
+			callback: (event) => {
+				send(self, 'video_source_set_ip_stream', async () => {
+					await self.api.call('APPS_SET_VIDEO_SOURCE', {
+						VideoSource: 8,
+						SourceUrl: event.options.url,
+						Protocol: event.options.protocol,
+						Account: event.options.account,
+						Password: event.options.password,
+					})
+					self.refreshSoon()
 				})
-				self.refreshSoon()
 			},
 		},
 		video_source_set_picture: {
 			name: 'Input: Show picture',
 			description: 'Switches to the photo input and selects a picture (multi-channel models).',
 			options: [{ id: 'pictureName', type: 'textinput', label: 'Picture file name', default: '', useVariables: true }],
-			callback: async (event) => {
-				await self.api.call('APPS_SET_VIDEO_SOURCE', {
-					VideoSource: 7,
-					PictureName: event.options.pictureName,
+			callback: (event) => {
+				send(self, 'video_source_set_picture', async () => {
+					await self.api.call('APPS_SET_VIDEO_SOURCE', {
+						VideoSource: 7,
+						PictureName: event.options.pictureName,
+					})
+					self.refreshSoon()
 				})
-				self.refreshSoon()
 			},
 		},
 		video_source_set_file: {
 			name: 'Input: Play file',
 			description: 'Switches to file playback and selects the file (multi-channel models).',
 			options: [{ id: 'filePath', type: 'textinput', label: 'File path', default: '', useVariables: true }],
-			callback: async (event) => {
-				await self.api.call('APPS_SET_VIDEO_SOURCE', {
-					VideoSource: 9,
-					FilePath: event.options.filePath,
+			callback: (event) => {
+				send(self, 'video_source_set_file', async () => {
+					await self.api.call('APPS_SET_VIDEO_SOURCE', {
+						VideoSource: 9,
+						FilePath: event.options.filePath,
+					})
+					self.refreshSoon()
 				})
-				self.refreshSoon()
 			},
 		},
 		audio_source_set: {
 			name: 'Audio: Select input',
 			options: [{ id: 'source', type: 'dropdown', label: 'Audio source', choices: audioSourceChoices, default: 0 }],
-			callback: async (event) => {
-				await self.api.call('APPS_SET_AUDIO_SOURCE', { AudioSource: event.options.source })
-				self.refreshSoon()
+			callback: (event) => {
+				send(self, 'audio_source_set', async () => {
+					// DoneCheck 1 commits the pending settings, like the audio step of the web UI.
+					await self.api.call('APPS_SET_AUDIO_SOURCE', { AudioSource: event.options.source, DoneCheck: 1 })
+					self.refreshSoon()
+				})
 			},
 		},
 		audio_volume_set: {
@@ -608,26 +756,30 @@ export function UpdateActions(self: ModuleInstance): void {
 				{ id: 'volume', type: 'number', label: 'Volume (0-255)', default: 128, min: 0, max: 255 },
 				{ id: 'standard', type: 'dropdown', label: 'Audio standard', choices: audioStandardChoices, default: 0 },
 			],
-			callback: async (event) => {
-				await self.api.call('APPS_SET_AUDIO_VOLUME', {
-					Volume: event.options.volume,
-					Standard: event.options.standard,
+			callback: (event) => {
+				send(self, 'audio_volume_set', async () => {
+					await self.api.call('APPS_SET_AUDIO_VOLUME', {
+						Volume: event.options.volume,
+						Standard: event.options.standard,
+					})
+					self.refreshSoon()
 				})
-				self.refreshSoon()
 			},
 		},
 		audio_volume_adjust: {
 			name: 'Audio: Adjust line-in volume',
 			description: 'Raises or lowers the analogue input volume by a number of steps.',
 			options: [{ id: 'amount', type: 'number', label: 'Change (-255 to 255)', default: 10, min: -255, max: 255 }],
-			callback: async (event) => {
-				const current = await self.api.call('APPS_GET_AUDIO_VOLUME')
-				const volume = Math.min(255, Math.max(0, asNumber(current['Volume']) + event.options.amount))
-				await self.api.call('APPS_SET_AUDIO_VOLUME', {
-					Volume: volume,
-					Standard: asNumber(current['Standard']),
+			callback: (event) => {
+				send(self, 'audio_volume_adjust', async () => {
+					const current = await self.api.call('APPS_GET_AUDIO_VOLUME')
+					const volume = Math.min(255, Math.max(0, asNumber(current['Volume']) + event.options.amount))
+					await self.api.call('APPS_SET_AUDIO_VOLUME', {
+						Volume: volume,
+						Standard: asNumber(current['Standard']),
+					})
+					self.refreshSoon()
 				})
-				self.refreshSoon()
 			},
 		},
 		video_tuning_set: {
@@ -639,15 +791,17 @@ export function UpdateActions(self: ModuleInstance): void {
 				{ id: 'saturation', type: 'number', label: 'Saturation (0-255)', default: 128, min: 0, max: 255 },
 				{ id: 'sharpness', type: 'number', label: 'Sharpness (0-255)', default: 128, min: 0, max: 255 },
 			],
-			callback: async (event) => {
-				await self.api.call('APPS_SET_VIDEO_TUNING', {
-					Brightness: event.options.brightness,
-					Contrast: event.options.contrast,
-					Hue: event.options.hue,
-					Saturation: event.options.saturation,
-					Sharpness: event.options.sharpness,
+			callback: (event) => {
+				send(self, 'video_tuning_set', async () => {
+					await self.api.call('APPS_SET_VIDEO_TUNING', {
+						Brightness: event.options.brightness,
+						Contrast: event.options.contrast,
+						Hue: event.options.hue,
+						Saturation: event.options.saturation,
+						Sharpness: event.options.sharpness,
+					})
+					self.refreshSoon()
 				})
-				self.refreshSoon()
 			},
 		},
 		video_mirror_set: {
@@ -656,12 +810,14 @@ export function UpdateActions(self: ModuleInstance): void {
 				{ id: 'vertical', type: 'checkbox', label: 'Vertical mirror', default: false },
 				{ id: 'horizontal', type: 'checkbox', label: 'Horizontal mirror', default: false },
 			],
-			callback: async (event) => {
-				await self.api.call('APPS_SET_VIDEO_MIRROR', {
-					Vertical: event.options.vertical ? 1 : 0,
-					Horizontal: event.options.horizontal ? 1 : 0,
+			callback: (event) => {
+				send(self, 'video_mirror_set', async () => {
+					await self.api.call('APPS_SET_VIDEO_MIRROR', {
+						Vertical: event.options.vertical ? 1 : 0,
+						Horizontal: event.options.horizontal ? 1 : 0,
+					})
+					self.refreshSoon()
 				})
-				self.refreshSoon()
 			},
 		},
 		pgm_set_layout: {
@@ -674,15 +830,17 @@ export function UpdateActions(self: ModuleInstance): void {
 				{ id: 'bgColor', type: 'colorpicker', label: 'Background colour', default: 0x000000 },
 				{ id: 'scale', type: 'dropdown', label: 'Scale', choices: pgmScaleChoices, default: 1 },
 			],
-			callback: async (event) => {
-				await self.api.setWithMerge('APPS_GET_PGM_STATUS', {}, 'APPS_SET_PGM_STATUS', PGM_WRITABLE_KEYS, {
-					PgmType: event.options.pgmType,
-					PgmArg1: event.options.arg1 - 1,
-					PgmArg2: event.options.arg2 - 1,
-					PgmBkColor: hexColor(event.options.bgColor),
-					PgmScale: event.options.scale,
+			callback: (event) => {
+				send(self, 'pgm_set_layout', async () => {
+					await self.api.setWithMerge('APPS_GET_PGM_STATUS', {}, 'APPS_SET_PGM_STATUS', PGM_WRITABLE_KEYS, {
+						PgmType: event.options.pgmType,
+						PgmArg1: event.options.arg1 - 1,
+						PgmArg2: event.options.arg2 - 1,
+						PgmBkColor: hexColor(event.options.bgColor),
+						PgmScale: event.options.scale,
+					})
+					self.refreshSoon()
 				})
-				self.refreshSoon()
 			},
 		},
 		pgm_set_position: {
@@ -696,17 +854,19 @@ export function UpdateActions(self: ModuleInstance): void {
 				{ id: 'height', type: 'number', label: 'Height', default: 1080, min: 1, max: 1080 },
 				{ id: 'layer', type: 'number', label: 'Layer (0-3)', default: 0, min: 0, max: 3 },
 			],
-			callback: async (event) => {
-				await self.api.call('APPS_SET_PGM_POSITION', {
-					PgmType: asNumber((await self.api.call('APPS_GET_PGM_STATUS'))['PgmType']),
-					SpriteNum: event.options.sprite - 1,
-					PositionX: event.options.x,
-					PositionY: event.options.y,
-					Width: event.options.width,
-					Height: event.options.height,
-					Layer: event.options.layer,
+			callback: (event) => {
+				send(self, 'pgm_set_position', async () => {
+					await self.api.call('APPS_SET_PGM_POSITION', {
+						PgmType: asNumber((await self.api.call('APPS_GET_PGM_STATUS'))['PgmType']),
+						SpriteNum: event.options.sprite - 1,
+						PositionX: event.options.x,
+						PositionY: event.options.y,
+						Width: event.options.width,
+						Height: event.options.height,
+						Layer: event.options.layer,
+					})
+					self.refreshSoon()
 				})
-				self.refreshSoon()
 			},
 		},
 		multiview_set_type: {
@@ -715,9 +875,11 @@ export function UpdateActions(self: ModuleInstance): void {
 			options: [
 				{ id: 'multiviewType', type: 'dropdown', label: 'Monitor output', choices: multiviewChoices, default: 0 },
 			],
-			callback: async (event) => {
-				await self.api.call('APPS_SET_MULTIVIEW_STATUS', { MultiviewType: event.options.multiviewType })
-				self.refreshSoon()
+			callback: (event) => {
+				send(self, 'multiview_set_type', async () => {
+					await self.api.call('APPS_SET_MULTIVIEW_STATUS', { MultiviewType: event.options.multiviewType })
+					self.refreshSoon()
+				})
 			},
 		},
 		monitor_set_fps: {
@@ -726,12 +888,14 @@ export function UpdateActions(self: ModuleInstance): void {
 				{ id: 'multiviewFps', type: 'number', label: 'Multiview FPS', default: 30, min: 1, max: 60 },
 				{ id: 'pgmFps', type: 'number', label: 'PGM FPS', default: 30, min: 1, max: 60 },
 			],
-			callback: async (event) => {
-				await self.api.setWithMerge('APPS_GET_MONITOR_FPS', {}, 'APPS_SET_MONITOR_FPS', MONITOR_FPS_KEYS, {
-					MultiviewFps: event.options.multiviewFps,
-					PgmFps: event.options.pgmFps,
+			callback: (event) => {
+				send(self, 'monitor_set_fps', async () => {
+					await self.api.setWithMerge('APPS_GET_MONITOR_FPS', {}, 'APPS_SET_MONITOR_FPS', MONITOR_FPS_KEYS, {
+						MultiviewFps: event.options.multiviewFps,
+						PgmFps: event.options.pgmFps,
+					})
+					self.refreshSoon()
 				})
-				self.refreshSoon()
 			},
 		},
 		monitor_set_volume: {
@@ -740,12 +904,14 @@ export function UpdateActions(self: ModuleInstance): void {
 				{ id: 'multiviewVolume', type: 'number', label: 'Multiview volume (0-255)', default: 128, min: 0, max: 255 },
 				{ id: 'pgmVolume', type: 'number', label: 'PGM volume (0-255)', default: 128, min: 0, max: 255 },
 			],
-			callback: async (event) => {
-				await self.api.setWithMerge('APPS_GET_MONITOR_VOLUME', {}, 'APPS_SET_MONITOR_VOLUME', MONITOR_VOLUME_KEYS, {
-					MultiviewVolume: event.options.multiviewVolume,
-					PgmVolume: event.options.pgmVolume,
+			callback: (event) => {
+				send(self, 'monitor_set_volume', async () => {
+					await self.api.setWithMerge('APPS_GET_MONITOR_VOLUME', {}, 'APPS_SET_MONITOR_VOLUME', MONITOR_VOLUME_KEYS, {
+						MultiviewVolume: event.options.multiviewVolume,
+						PgmVolume: event.options.pgmVolume,
+					})
+					self.refreshSoon()
 				})
-				self.refreshSoon()
 			},
 		},
 		osd_set_text: {
@@ -761,24 +927,26 @@ export function UpdateActions(self: ModuleInstance): void {
 				{ id: 'textSize', type: 'number', label: 'Text size', default: 32, min: 8, max: 200 },
 				{ id: 'fontColor', type: 'colorpicker', label: 'Text colour', default: 0xffffff },
 			],
-			callback: async (event) => {
-				await self.api.setWithMerge(
-					'APPS_GET_OSD_PROPERTY',
-					{ OsdLayer: event.options.layer },
-					'APPS_SET_OSD_PROPERTY',
-					OSD_WRITABLE_KEYS,
-					{
-						OsdLayer: event.options.layer,
-						OsdText: event.options.text,
-						PositionX: event.options.x,
-						PositionY: event.options.y,
-						Width: event.options.width,
-						Height: event.options.height,
-						TextSize: event.options.textSize,
-						FontColor: hexColor(event.options.fontColor),
-					},
-				)
-				self.refreshSoon()
+			callback: (event) => {
+				send(self, 'osd_set_text', async () => {
+					await self.api.setWithMerge(
+						'APPS_GET_OSD_PROPERTY',
+						{ OsdLayer: event.options.layer },
+						'APPS_SET_OSD_PROPERTY',
+						OSD_WRITABLE_KEYS,
+						{
+							OsdLayer: event.options.layer,
+							OsdText: event.options.text,
+							PositionX: event.options.x,
+							PositionY: event.options.y,
+							Width: event.options.width,
+							Height: event.options.height,
+							TextSize: event.options.textSize,
+							FontColor: hexColor(event.options.fontColor),
+						},
+					)
+					self.refreshSoon()
+				})
 			},
 		},
 		osd_set_enabled: {
@@ -787,12 +955,14 @@ export function UpdateActions(self: ModuleInstance): void {
 				{ id: 'layer', type: 'number', label: 'OSD layer (0-64)', default: 0, min: 0, max: 64 },
 				{ id: 'enabled', type: 'checkbox', label: 'Layer visible', default: true },
 			],
-			callback: async (event) => {
-				await self.api.call('APPS_SET_OSD_STATUS', {
-					OsdLayer: event.options.layer,
-					Status: event.options.enabled ? 1 : 0,
+			callback: (event) => {
+				send(self, 'osd_set_enabled', async () => {
+					await self.api.call('APPS_SET_OSD_STATUS', {
+						OsdLayer: event.options.layer,
+						Status: event.options.enabled ? 1 : 0,
+					})
+					self.refreshSoon()
 				})
-				self.refreshSoon()
 			},
 		},
 		snapshot_take: {
@@ -803,14 +973,16 @@ export function UpdateActions(self: ModuleInstance): void {
 				{ id: 'fileType', type: 'dropdown', label: 'File type', choices: snapshotFileTypeChoices, default: 0 },
 				{ id: 'quality', type: 'number', label: 'JPEG quality', default: 90, min: 1, max: 100 },
 			],
-			callback: async (event) => {
-				await self.api.call('APPS_SET_SNAPSHOT', {
-					Enabled: 1,
-					FileName: event.options.fileName,
-					FileType: event.options.fileType,
-					Quality: event.options.quality,
+			callback: (event) => {
+				send(self, 'snapshot_take', async () => {
+					await self.api.call('APPS_SET_SNAPSHOT', {
+						Enabled: 1,
+						FileName: event.options.fileName,
+						FileType: event.options.fileType,
+						Quality: event.options.quality,
+					})
+					self.refreshSoon()
 				})
-				self.refreshSoon()
 			},
 		},
 		mixer_set_volume: {
@@ -820,42 +992,50 @@ export function UpdateActions(self: ModuleInstance): void {
 				{ id: 'mixerId', type: 'dropdown', label: 'Mixer channel', choices: mixerChoices, default: 0 },
 				{ id: 'volume', type: 'number', label: 'Volume (0-255)', default: 128, min: 0, max: 255 },
 			],
-			callback: async (event) => {
-				await self.api.setWithMerge(
-					'APPS_GET_MIXER_PROPERTY',
-					{ MixerId: event.options.mixerId },
-					'APPS_SET_MIXER_PROPERTY',
-					['MixerType', 'MixerVolume'],
-					{ MixerVolume: event.options.volume },
-				)
-				self.refreshSoon()
+			callback: (event) => {
+				send(self, 'mixer_set_volume', async () => {
+					await self.api.setWithMerge(
+						'APPS_GET_MIXER_PROPERTY',
+						{ MixerId: event.options.mixerId },
+						'APPS_SET_MIXER_PROPERTY',
+						['MixerType', 'MixerVolume'],
+						{ MixerVolume: event.options.volume },
+					)
+					self.refreshSoon()
+				})
 			},
 		},
 		device_set_name: {
 			name: 'Device: Set device name',
 			options: [{ id: 'name', type: 'textinput', label: 'Device name', default: 'NVS-33', useVariables: true }],
-			callback: async (event) => {
-				await self.api.call('SYSTEM_SET_DEVICE_NAME', { DEVICE_NAME: event.options.name })
-				self.state.deviceName = event.options.name
-				self.refreshSoon()
+			callback: (event) => {
+				send(self, 'device_set_name', async () => {
+					await self.api.call('SYSTEM_SET_DEVICE_NAME', { DEVICE_NAME: event.options.name })
+					self.state.deviceName = event.options.name
+					self.refreshSoon()
+				})
 			},
 		},
 		device_reboot: {
 			name: 'Device: Reboot',
 			description: 'Restarts the device. It is offline for about a minute.',
 			options: [],
-			callback: async () => {
-				await self.api.call('SYSTEM_REBOOT')
-				self.api.resetSession()
-				self.updateStatus(InstanceStatus.Disconnected, 'Rebooting')
+			callback: () => {
+				send(self, 'device_reboot', async () => {
+					await self.api.call('SYSTEM_REBOOT')
+					self.api.resetSession()
+					self.updateStatus(InstanceStatus.Disconnected, 'Rebooting')
+				})
 			},
 		},
 		refresh: {
 			name: 'Device: Refresh state now',
 			description: 'Polls the device immediately, even when periodic polling is disabled.',
 			options: [],
-			callback: async () => {
-				await self.poll()
+			callback: () => {
+				send(self, 'refresh', async () => {
+					await self.poll()
+				})
 			},
 		},
 	})

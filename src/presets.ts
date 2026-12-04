@@ -231,28 +231,43 @@ export function UpdatePresets(self: ModuleInstance): void {
 		feedbacks: [],
 	}
 
-	presets['encoder_bitrate_high'] = {
-		type: 'simple',
-		name: 'Encoder: Bitrate 8000 kbps',
-		style: { text: 'Bitrate\\n8 Mbps', size: '14', color: 0xffffff, bgcolor: 0x000000 },
-		steps: [{ down: [{ actionId: 'encoder_set_bitrate', options: { encoder: 0, bitrate: 8000 } }], up: [] }],
-		feedbacks: [],
-	}
-
-	presets['encoder_bitrate_medium'] = {
-		type: 'simple',
-		name: 'Encoder: Bitrate 4000 kbps',
-		style: { text: 'Bitrate\\n4 Mbps', size: '14', color: 0xffffff, bgcolor: 0x000000 },
-		steps: [{ down: [{ actionId: 'encoder_set_bitrate', options: { encoder: 0, bitrate: 4000 } }], up: [] }],
-		feedbacks: [],
-	}
-
-	presets['encoder_bitrate_low'] = {
-		type: 'simple',
-		name: 'Encoder: Bitrate 1500 kbps',
-		style: { text: 'Bitrate\\n1.5 Mbps', size: '14', color: 0xffffff, bgcolor: 0x000000 },
-		steps: [{ down: [{ actionId: 'encoder_set_bitrate', options: { encoder: 0, bitrate: 1500 } }], up: [] }],
-		feedbacks: [],
+	// Every video bitrate the Operation page of the device web UI offers for the main encoder
+	// (select #set_bitrate0, FW20210205NVS_V07). All of them are accepted by the firmware and read
+	// back unchanged, including the three high values that the page only shows in Record Only mode.
+	const encoderBitrates: [number, string][] = [
+		[16000, '16 Mbps'],
+		[12288, '12 Mbps'],
+		[10240, '10 Mbps'],
+		[8192, '8 Mbps'],
+		[7000, '7 Mbps'],
+		[6000, '6 Mbps'],
+		[5000, '5 Mbps'],
+		[4000, '4 Mbps'],
+		[3000, '3 Mbps'],
+		[2500, '2.5 Mbps'],
+		[2000, '2 Mbps'],
+		[1500, '1.5 Mbps'],
+		[1000, '1 Mbps'],
+		[512, '512 kbps'],
+		[256, '256 kbps'],
+	]
+	const bitratePresets: string[] = []
+	for (const [bitrate, label] of encoderBitrates) {
+		const id = `encoder_bitrate_${bitrate}`
+		bitratePresets.push(id)
+		presets[id] = {
+			type: 'simple',
+			name: `Encoder: Bitrate ${bitrate} kbps`,
+			style: { text: `Bitrate\\n${label}`, size: '14', color: 0xffffff, bgcolor: 0x000000 },
+			steps: [{ down: [{ actionId: 'encoder_set_bitrate', options: { encoder: 0, bitrate } }], up: [] }],
+			feedbacks: [
+				{
+					feedbackId: 'encoder_bitrate_is',
+					options: { encoder: 0, bitrate },
+					style: { bgcolor: 0x0000ff, color: 0xffffff },
+				},
+			],
+		}
 	}
 
 	presets['pgm_full'] = {
@@ -400,140 +415,6 @@ export function UpdatePresets(self: ModuleInstance): void {
 		feedbacks: [],
 	}
 
-	presets['sig_status'] = {
-		type: 'simple',
-		name: 'Preview: Signal present',
-		style: {
-			text: `SIGNAL\\n$(${MODULE_ID}:input_signal)`,
-			size: '14',
-			color: 0xffffff,
-			bgcolor: 0x000000,
-		},
-		steps: [{ down: [{ actionId: 'refresh', options: {} }], up: [] }],
-		feedbacks: [
-			{
-				feedbackId: 'signal_present',
-				options: {},
-				style: { bgcolor: 0x00ff00, color: 0x000000 },
-			},
-		],
-	}
-
-	presets['sig_resolution'] = {
-		type: 'simple',
-		name: 'Preview: Resolution',
-		style: {
-			text: `RES\\n$(${MODULE_ID}:input_resolution)`,
-			size: '14',
-			color: 0xffffff,
-			bgcolor: 0x000000,
-		},
-		steps: [{ down: [{ actionId: 'refresh', options: {} }], up: [] }],
-		feedbacks: [],
-	}
-
-	presets['sig_framerate'] = {
-		type: 'simple',
-		name: 'Preview: Frame rate',
-		style: {
-			text: `FPS\\n$(${MODULE_ID}:input_framerate)`,
-			size: '14',
-			color: 0xffffff,
-			bgcolor: 0x000000,
-		},
-		steps: [{ down: [{ actionId: 'refresh', options: {} }], up: [] }],
-		feedbacks: [],
-	}
-
-	presets['sig_scan'] = {
-		type: 'simple',
-		name: 'Preview: Scan mode',
-		style: {
-			text: `SCAN\\n$(${MODULE_ID}:input_scan)`,
-			size: '14',
-			color: 0xffffff,
-			bgcolor: 0x000000,
-		},
-		steps: [{ down: [{ actionId: 'refresh', options: {} }], up: [] }],
-		feedbacks: [],
-	}
-
-	presets['sig_source'] = {
-		type: 'simple',
-		name: 'Preview: Video source',
-		style: {
-			text: `SOURCE\\n$(${MODULE_ID}:video_source)`,
-			size: '14',
-			color: 0xffffff,
-			bgcolor: 0x000000,
-		},
-		steps: [{ down: [{ actionId: 'refresh', options: {} }], up: [] }],
-		feedbacks: [],
-	}
-
-	presets['sig_audio_format'] = {
-		type: 'simple',
-		name: 'Preview: Audio format',
-		style: {
-			text: `AUDIO\\n$(${MODULE_ID}:input_audio)`,
-			size: '7',
-			color: 0xffffff,
-			bgcolor: 0x000000,
-		},
-		steps: [{ down: [{ actionId: 'refresh', options: {} }], up: [] }],
-		feedbacks: [],
-	}
-
-	presets['sig_audio_source'] = {
-		type: 'simple',
-		name: 'Preview: Audio source',
-		style: {
-			text: `A.SRC\\n$(${MODULE_ID}:audio_source)`,
-			size: '14',
-			color: 0xffffff,
-			bgcolor: 0x000000,
-		},
-		steps: [{ down: [{ actionId: 'refresh', options: {} }], up: [] }],
-		feedbacks: [],
-	}
-
-	presets['preview_toggle'] = {
-		type: 'simple',
-		name: 'Video preview: on/off (starts the RTSP stream when needed)',
-		style: {
-			text: `PREVIEW\\n$(${MODULE_ID}:preview_status)`,
-			size: '7',
-			color: 0xffffff,
-			bgcolor: 0x000000,
-		},
-		steps: [{ down: [{ actionId: 'preview_toggle', options: {} }], up: [] }],
-		feedbacks: [
-			{
-				feedbackId: 'preview_active',
-				options: {},
-				style: { bgcolor: 0x00aa00, color: 0xffffff },
-			},
-		],
-	}
-
-	presets['preview_video'] = {
-		type: 'simple',
-		name: 'Preview: live video frame (10 s fresh)',
-		style: { text: '', size: 'auto', color: 0xffffff, bgcolor: 0x000000 },
-		steps: [{ down: [{ actionId: 'refresh', options: {} }], up: [] }],
-		feedbacks: [{ feedbackId: 'video_preview', options: {} }],
-	}
-
-	for (let tile = 1; tile <= 9; tile += 1) {
-		presets[`preview_tile_${tile}`] = {
-			type: 'simple',
-			name: `Video preview 3x3: tile ${tile} of 9`,
-			style: { text: '', size: 'auto', color: 0xffffff, bgcolor: 0x000000 },
-			steps: [{ down: [{ actionId: 'refresh', options: {} }], up: [] }],
-			feedbacks: [{ feedbackId: 'video_preview_tile', options: { tile } }],
-		}
-	}
-
 	presets['device_refresh'] = {
 		type: 'simple',
 		name: 'Device: Refresh state',
@@ -598,7 +479,7 @@ export function UpdatePresets(self: ModuleInstance): void {
 					id: 'bitrate-group',
 					type: 'simple',
 					name: 'Main encoder bitrate',
-					presets: ['encoder_bitrate_high', 'encoder_bitrate_medium', 'encoder_bitrate_low'],
+					presets: bitratePresets,
 				},
 			],
 		},
@@ -620,42 +501,6 @@ export function UpdatePresets(self: ModuleInstance): void {
 					type: 'simple',
 					name: 'Device info',
 					presets: ['storage_sd_info', 'input_sdi_format', 'input_active'],
-				},
-				{
-					id: 'video-preview-group',
-					type: 'simple',
-					name: 'Video preview',
-					presets: ['preview_toggle', 'preview_video'],
-				},
-				{
-					id: 'video-preview-9-group',
-					type: 'simple',
-					name: 'Video preview split on 9 keys (3x3)',
-					presets: [
-						'preview_tile_1',
-						'preview_tile_2',
-						'preview_tile_3',
-						'preview_tile_4',
-						'preview_tile_5',
-						'preview_tile_6',
-						'preview_tile_7',
-						'preview_tile_8',
-						'preview_tile_9',
-					],
-				},
-				{
-					id: 'signal-preview-group',
-					type: 'simple',
-					name: 'Signal preview (7 keys)',
-					presets: [
-						'sig_status',
-						'sig_resolution',
-						'sig_framerate',
-						'sig_scan',
-						'sig_source',
-						'sig_audio_format',
-						'sig_audio_source',
-					],
 				},
 			],
 		},
