@@ -7,6 +7,34 @@ All notable changes to this project are recorded here. The format follows
 The full text of each release is kept in [`.github/release-notes/`](./.github/release-notes),
 one file per tag, and is what the GitHub release is built from.
 
+## [2.0.0] — 2026-12-04
+
+All 15 video bitrates of the device web UI as presets, no more blinking front LED, and the
+video preview removed.
+**40 actions, 11 feedbacks, 30 variables, 40 presets.**
+
+### Added
+
+- **Video bitrate presets for every value of the device web UI**: 16, 12, 10, 8, 7, 6, 5, 4,
+  3, 2.5, 2, 1.5 and 1 Mbps, plus 512 and 256 kbps, on the main encoder. The 8 Mbps preset
+  now sends 8192 kbps, the exact value the device menu uses.
+
+### Fixed
+
+- **REC/STREAM no longer blink forever** after a bitrate change: the module now replays the
+  end-of-write sequence of the device web UI (`APPS_SET_OPM_LED_STOP`), which the firmware
+  needs to stop the front-panel LED.
+- **Encoder writes are serialized** with a read-back and a single retry: the firmware silently
+  drops a write that arrives while it is still applying the previous one, so a 8 Mbps press
+  could be lost when the previous write was still in flight.
+
+### Removed
+
+- **Video preview** (action, presets, `preview_*` variables and its configuration fields):
+  the NVS-33 has no JPEG snapshot function and the RTSP-based preview was unreliable, so it
+  has been dropped. The `child-process` manifest permission is gone with it. Buttons using
+  preview actions, presets or variables no longer work after the upgrade.
+
 ## [1.1.0] — 2026-11-24
 
 Live video preview, working front-panel record LED, and information presets.
