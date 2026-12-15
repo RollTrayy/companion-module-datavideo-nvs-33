@@ -62,6 +62,12 @@ export const ENCODER_PROFILES: Record<number, string> = {
 	2: 'High',
 }
 
+export const BITRATE_MODES: Record<number, string> = {
+	2: 'High',
+	1: 'Mid',
+	0: 'Low',
+}
+
 export function labelOf(labels: Record<number, string>, id: number, prefix = 'Unknown'): string {
 	return labels[id] ?? `${prefix} ${id}`
 }

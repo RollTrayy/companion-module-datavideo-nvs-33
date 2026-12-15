@@ -4,6 +4,7 @@ import { asNumber, saveEncoderStateAndStopLed } from './nvs.js'
 import type { NvsParams } from './nvs.js'
 import {
 	AUDIO_SOURCES,
+	BITRATE_MODES,
 	ENCODER_PROFILES,
 	MULTIVIEW_TYPES,
 	PGM_SCALES,
@@ -17,6 +18,7 @@ export type ActionsSchema = {
 	streaming_stop: { options: { stream: number } }
 	streaming_toggle: { options: { stream: number; streamType: number } }
 	encoder_set_bitrate: { options: { encoder: number; bitrate: number } }
+	encoder_set_bitrate_mode: { options: { mode: number } }
 	encoder_set_resolution: { options: { encoder: number; width: number; height: number } }
 	encoder_set_framerate: { options: { encoder: number; framerate: number } }
 	encoder_set_gop: { options: { encoder: number; gop: number } }
@@ -104,6 +106,7 @@ const pgmTypeChoices = Object.entries(PGM_TYPES).map(([id, label]) => ({ id: Num
 const pgmScaleChoices = Object.entries(PGM_SCALES).map(([id, label]) => ({ id: Number(id), label }))
 const multiviewChoices = Object.entries(MULTIVIEW_TYPES).map(([id, label]) => ({ id: Number(id), label }))
 const profileChoices = Object.entries(ENCODER_PROFILES).map(([id, label]) => ({ id: Number(id), label }))
+const bitrateModeChoices = [2, 1, 0].map((id) => ({ id, label: BITRATE_MODES[id] }))
 // Values accepted by the device web UI for the recording split size.
 const recordFileSizeChoices = [
 	{ id: 200, label: '200 MB' },
@@ -170,6 +173,18 @@ const MONITOR_FPS_KEYS = ['MultiviewFps', 'PgmFps']
 
 function encoderForStream(stream: number): number {
 	return stream === 2 ? 1 : 0
+}
+
+/**
+ * Bitrate mode (front panel H/M/L LED) that matches a video bitrate. The module presets follow
+ * the three classic rates: 8 Mbps and above = High, 2.5 to 5 Mbps = Mid, below 2.5 Mbps = Low.
+ * The device itself only stores one bitrate per mode; changing the bitrate through the module
+ * selects the matching mode so the front panel LED follows the button.
+ */
+function bitrateModeForBitrate(bitrate: number): number {
+	if (bitrate >= 6000) return 2
+	if (bitrate >= 2500) return 1
+	return 0
 }
 
 function hexColor(value: number): string {
@@ -397,8 +412,10 @@ export function UpdateActions(self: ModuleInstance): void {
 				})
 			},
 		},
-			encoder_set_bitrate: {
+		encoder_set_bitrate: {
 			name: 'Encoder: Set video bitrate',
+			description:
+				'Changes the video bitrate and selects the matching bitrate mode (High at 6 Mbps and up, Mid from 2.5 to 5 Mbps, Low below 2.5 Mbps), like the device web UI applied on the Operation page.',
 			options: [
 				{ id: 'encoder', type: 'dropdown', label: 'Encoder', choices: encoderChoices, default: 0 },
 				{ id: 'bitrate', type: 'number', label: 'Bitrate (kbps)', default: 4000, min: 44, max: 65536 },
@@ -407,9 +424,24 @@ export function UpdateActions(self: ModuleInstance): void {
 				send(self, 'encoder_set_bitrate', async () => {
 					await self.setEncoderGroup(
 						event.options.encoder,
-						{ BitRate: event.options.bitrate, DoneCheck: 1 },
-						['BitRate'],
+						{
+							BitRate: event.options.bitrate,
+							BitrateMode: bitrateModeForBitrate(event.options.bitrate),
+							DoneCheck: 1,
+						},
+						['BitRate', 'BitrateMode'],
 					)
+				})
+			},
+		},
+		encoder_set_bitrate_mode: {
+			name: 'Encoder: Set bitrate mode',
+			description:
+				'Changes the device bitrate mode (High, Mid or Low) and applies it with the bitrate stored for that mode, like the Bitrate mode menu of the device web UI.',
+			options: [{ id: 'mode', type: 'dropdown', label: 'Bitrate mode', choices: bitrateModeChoices, default: 2 }],
+			callback: (event) => {
+				send(self, 'encoder_set_bitrate_mode', async () => {
+					await self.setBitrateMode(event.options.mode)
 				})
 			},
 		},
@@ -465,7 +497,9 @@ export function UpdateActions(self: ModuleInstance): void {
 			],
 			callback: (event) => {
 				send(self, 'encoder_set_profile', async () => {
-					await self.setEncoderGroup(event.options.encoder, { Profile: event.options.profile, DoneCheck: 1 })
+					await self.setEncoderGroup(event.options.encoder, { Profile: event.options.profile, DoneCheck: 1 }, [
+						'Profile',
+					])
 				})
 			},
 		},

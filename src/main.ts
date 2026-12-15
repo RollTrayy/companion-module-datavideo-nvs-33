@@ -61,6 +61,8 @@ export type ModuleState = {
 	streaming: Record<number, StreamState>
 	recording: Record<number, RecordState>
 	encoder: Record<number, EncoderState>
+	/** Active bitrate mode of the current operation mode: 2 High, 1 Mid, 0 Low (-1 unknown). */
+	bitrateMode: number
 	videoSource: number
 	audioSource: number
 	input: InputState
@@ -81,6 +83,7 @@ function createDefaultState(): ModuleState {
 		streaming: { 1: emptyStream(), 2: emptyStream() },
 		recording: { 1: emptyRecord(), 2: emptyRecord() },
 		encoder: { 0: emptyEncoder(), 1: emptyEncoder() },
+		bitrateMode: -1,
 		videoSource: -1,
 		audioSource: -1,
 		input: {
@@ -143,6 +146,8 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	private refreshTimer: NodeJS.Timeout | undefined
 	private polling = false
 	private pollCount = 0
+	/** Encoder values are re-read on the next poll after an encoder write. */
+	private encoderStateRefreshPending = false
 
 	constructor(internal: unknown) {
 		super(internal)
@@ -326,10 +331,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 					await this.api.call('APPS_SET_ENCODER_PROPERTY', params)
 					if (await this.encoderGroupApplied(encoder, patch, verifyKeys)) return
 
-					this.log(
-						'warn',
-						`Encoder ${encoder}: the device did not apply ${verifyKeys.join(', ')}, writing it again`,
-					)
+					this.log('warn', `Encoder ${encoder}: the device did not apply ${verifyKeys.join(', ')}, writing it again`)
 				}
 
 				throw new Error(`the device did not apply ${verifyKeys.join(', ')}`)
@@ -344,13 +346,46 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 						`Could not save the encoder state: ${error instanceof Error ? error.message : String(error)}`,
 					)
 				}
+				// Read the encoder values back on the next poll so the bitrate and profile
+				// feedbacks change the button colours without waiting for the periodic refresh.
+				this.encoderStateRefreshPending = true
 				this.refreshSoon()
 			}
 		})
 	}
 
+	/**
+	 * Changes the device bitrate mode (Low/Mid/High) the way the device web UI does when its
+	 * « Bitrate mode » select is changed and Apply is pressed: the mode is written together with
+	 * the bitrate the device stores for that mode (APPS_GET_CUSTOMER_BITRATEMODE), then the usual
+	 * encoder write sequence runs. Measured on the NVS-33: APPS_GET_DEFAULT_SETTINGS answers the
+	 * active bitrate_mode, which is what moves the H/M/L LED on the front panel.
+	 */
+	async setBitrateMode(mode: number): Promise<void> {
+		const operationMode = asNumber((await this.api.call('APPS_GET_OPERATION_MODE'))['OperationMode'], 2)
+		const customer = await this.api.call('APPS_GET_CUSTOMER_BITRATEMODE')
+
+		const patchFor = (key: string, doneCheck: number): NvsParams => {
+			const patch: NvsParams = { BitrateMode: mode, DoneCheck: doneCheck }
+			const stored = asNumber(customer[key], -1)
+			if (stored >= 0) patch['BitRate'] = stored
+			return patch
+		}
+
+		if (operationMode === 0) {
+			// Stream and Record keeps a separate bitrate for the sub encoder in each mode; the web UI
+			// writes the sub encoder first (DoneCheck 0) and commits with the main encoder.
+			await this.setEncoderGroup(1, patchFor(`RS_sub_${mode}`, 0), [])
+			await this.setEncoderGroup(0, patchFor(`RS_main_${mode}`, 1), ['BitrateMode', 'BitRate'])
+			return
+		}
+
+		const key = operationMode === 1 ? `Stream_${mode}` : `Record_${mode}`
+		await this.setEncoderGroup(0, patchFor(key, 1), ['BitrateMode', 'BitRate'])
+	}
+
 	/** Runs encoder property work one item at a time, in the order the requests arrived. */
-	private enqueueEncoderWrite(task: () => Promise<void>): Promise<void> {
+	private async enqueueEncoderWrite(task: () => Promise<void>): Promise<void> {
 		const queued = this.encoderWriteQueue.then(task, task)
 		// A failed write must not block the next one.
 		this.encoderWriteQueue = queued.catch(() => undefined)
@@ -362,12 +397,25 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		if (keys.length === 0) return true
 
 		const current = await this.api.call('APPS_GET_ENCODER_PROPERTY', { EncoderNum: encoder })
-		return keys.every((key) => {
+		for (const key of keys) {
 			const expected = patch[key]
-			if (expected === undefined) return true
-			if (typeof expected === 'number') return asNumber(current[key], Number.NaN) === expected
-			return asString(current[key]) === String(expected).trim()
-		})
+			if (expected === undefined) continue
+			if (key === 'BitrateMode') {
+				// BitrateMode is not part of APPS_GET_ENCODER_PROPERTY: the device reports the active
+				// mode as bitrate_mode of APPS_GET_DEFAULT_SETTINGS for the current operation mode.
+				const operationMode = await this.currentOperationMode()
+				if (operationMode === null) return false
+				const defaults = await this.api.call('APPS_GET_DEFAULT_SETTINGS', { OperationMode: operationMode })
+				if (asNumber(defaults['bitrate_mode'], Number.NaN) !== asNumber(expected, Number.NaN)) return false
+				continue
+			}
+			if (typeof expected === 'number') {
+				if (asNumber(current[key], Number.NaN) !== expected) return false
+			} else if (asString(current[key]) !== String(expected).trim()) {
+				return false
+			}
+		}
+		return true
 	}
 
 	/** Current operation mode of the device, or null when it cannot be read. */
@@ -405,6 +453,8 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			if (asNumber(check['OperationMode']) !== mode) {
 				throw new Error(`operation mode is ${asNumber(check['OperationMode'])}, expected ${mode}`)
 			}
+			// Each operation mode has its own bitrate mode; refresh it on the next poll.
+			this.encoderStateRefreshPending = true
 		})
 	}
 
@@ -567,6 +617,8 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 				'recording_any',
 				'video_source_is',
 				'encoder_bitrate_is',
+				'encoder_bitrate_mode_is',
+				'encoder_profile_is',
 				'audio_source_is',
 				'signal_present',
 				'pgm_type_is',
@@ -660,8 +712,10 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		const hlsPreview = await this.readOptional('SYSTEM_GET_HLS_PREVIEW')
 		if (hlsPreview) this.state.hlsPreview = asBoolean(hlsPreview['HLSPreviewEnable'])
 
-		// Encoder settings change rarely, so they are refreshed on the first poll and then periodically.
-		if (this.pollCount === 1 || this.pollCount % 5 === 0) {
+		// Encoder settings change rarely, so they are refreshed on the first poll, after an
+		// encoder write, and then periodically.
+		if (this.pollCount === 1 || this.pollCount % 5 === 0 || this.encoderStateRefreshPending) {
+			this.encoderStateRefreshPending = false
 			for (const encoder of [0, 1]) {
 				const encoderState = await this.readOptional('APPS_GET_ENCODER_PROPERTY', { EncoderNum: encoder })
 				if (!encoderState) continue
@@ -672,6 +726,17 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 					framerate: asNumber(encoderState['Framerate']),
 					gop: asNumber(encoderState['GOP']),
 					profile: asNumber(encoderState['Profile']),
+				}
+			}
+
+			// The bitrate mode (front H/M/L LED) belongs to the current operation mode and is only
+			// answered by APPS_GET_DEFAULT_SETTINGS, not by APPS_GET_ENCODER_PROPERTY.
+			const operationMode = await this.readOptional('APPS_GET_OPERATION_MODE')
+			if (operationMode) {
+				const mode = asNumber(operationMode['OperationMode'], -1)
+				if (mode >= 0) {
+					const defaults = await this.readOptional('APPS_GET_DEFAULT_SETTINGS', { OperationMode: mode })
+					if (defaults) this.state.bitrateMode = asNumber(defaults['bitrate_mode'], -1)
 				}
 			}
 

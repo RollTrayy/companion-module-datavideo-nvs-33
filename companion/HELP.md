@@ -35,7 +35,10 @@ configured for RTMP is started as RTMP, not as RTSP.
 
 ## Encoder
 
-- **Set video bitrate** (44–65536 kbps)
+- **Set video bitrate** (44–65536 kbps) – also selects the matching bitrate mode (High at
+  6 Mbps and up, Mid from 2.5 to 5 Mbps, Low below), so the front-panel H/M/L LED follows.
+- **Set bitrate mode** (High / Mid / Low) – applies the bitrate the device stores for that
+  mode, like the « Bitrate mode » menu of the device web UI, and moves the H/M/L LED.
 - **Set resolution** (128–1920 × 64–1080)
 - **Set frame rate** (1–60 fps)
 - **Set GOP**
@@ -44,6 +47,8 @@ configured for RTMP is started as RTMP, not as RTSP.
 
 The device requires the whole encoder property block on every write, so the module reads
 the current block first and only replaces the value you changed. Nothing else is reset.
+While a recording is running the device refuses encoder writes; the module logs the
+error `the encoder is busy — a recording is probably running, stop it first`.
 
 ## Streaming server properties
 
@@ -130,6 +135,9 @@ exposed by this module.
 - Streaming is active (per stream and protocol)
 - Any streaming is active
 - Recording is active (per recording) / any recording is active
+- Encoder video bitrate is (per encoder)
+- Encoder bitrate mode is (High / Mid / Low)
+- Encoder H.264 profile is (per encoder)
 - Video input is selected
 - Audio input is selected
 - Input signal is detected

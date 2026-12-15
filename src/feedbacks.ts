@@ -1,5 +1,13 @@
 import type ModuleInstance from './main.js'
-import { AUDIO_SOURCES, MULTIVIEW_TYPES, PGM_TYPES, STREAM_TYPES, VIDEO_SOURCES } from './labels.js'
+import {
+	AUDIO_SOURCES,
+	BITRATE_MODES,
+	ENCODER_PROFILES,
+	MULTIVIEW_TYPES,
+	PGM_TYPES,
+	STREAM_TYPES,
+	VIDEO_SOURCES,
+} from './labels.js'
 
 export type FeedbacksSchema = {
 	streaming_active: { type: 'boolean'; options: { stream: number; streamType: number } }
@@ -8,6 +16,8 @@ export type FeedbacksSchema = {
 	recording_any: { type: 'boolean'; options: Record<string, never> }
 	video_source_is: { type: 'boolean'; options: { source: number } }
 	encoder_bitrate_is: { type: 'boolean'; options: { encoder: number; bitrate: number } }
+	encoder_bitrate_mode_is: { type: 'boolean'; options: { mode: number } }
+	encoder_profile_is: { type: 'boolean'; options: { encoder: number; profile: number } }
 	audio_source_is: { type: 'boolean'; options: { source: number } }
 	signal_present: { type: 'boolean'; options: Record<string, never> }
 	pgm_type_is: { type: 'boolean'; options: { pgmType: number } }
@@ -28,6 +38,10 @@ const recordChoices = [
 ]
 
 const videoSourceChoices = Object.entries(VIDEO_SOURCES).map(([id, label]) => ({ id: Number(id), label }))
+
+const profileChoices = Object.entries(ENCODER_PROFILES).map(([id, label]) => ({ id: Number(id), label }))
+
+const bitrateModeChoices = [2, 1, 0].map((id) => ({ id, label: BITRATE_MODES[id] }))
 
 const encoderChoices = [
 	{ id: 0, label: 'Main encoder' },
@@ -85,6 +99,23 @@ export function UpdateFeedbacks(self: ModuleInstance): void {
 				{ id: 'bitrate', type: 'number', label: 'Bitrate (kbps)', default: 4000, min: 44, max: 65536 },
 			],
 			callback: (feedback) => self.state.encoder[feedback.options.encoder]?.bitrate === feedback.options.bitrate,
+		},
+		encoder_bitrate_mode_is: {
+			name: 'Encoder bitrate mode is',
+			type: 'boolean',
+			defaultStyle: { bgcolor: 0x0000ff, color: 0xffffff },
+			options: [{ id: 'mode', type: 'dropdown', label: 'Bitrate mode', choices: bitrateModeChoices, default: 2 }],
+			callback: (feedback) => self.state.bitrateMode === feedback.options.mode,
+		},
+		encoder_profile_is: {
+			name: 'Encoder H.264 profile is',
+			type: 'boolean',
+			defaultStyle: { bgcolor: 0x0000ff, color: 0xffffff },
+			options: [
+				{ id: 'encoder', type: 'dropdown', label: 'Encoder', choices: encoderChoices, default: 0 },
+				{ id: 'profile', type: 'dropdown', label: 'Profile', choices: profileChoices, default: 2 },
+			],
+			callback: (feedback) => self.state.encoder[feedback.options.encoder]?.profile === feedback.options.profile,
 		},
 		video_source_is: {
 			name: 'Video input is selected',

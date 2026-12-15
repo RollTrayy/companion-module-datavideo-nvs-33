@@ -270,6 +270,65 @@ export function UpdatePresets(self: ModuleInstance): void {
 		}
 	}
 
+	// Compatibility aliases: buttons placed with module 1.x reference these preset ids. They point to
+	// the web UI values of 8, 4 and 1.5 Mbps (8192, 4000 and 1500 kbps), the values the device web
+	// UI applies for High, Mid and Low.
+	presets['encoder_bitrate_high'] = presets['encoder_bitrate_8192']
+	presets['encoder_bitrate_medium'] = presets['encoder_bitrate_4000']
+	presets['encoder_bitrate_low'] = presets['encoder_bitrate_1500']
+
+	// The three H.264 profiles the Operation page of the device web UI offers for the main encoder
+	// (select #set_profile0, FW20210205NVS_V07), with the same values as ENCODER_PROFILES.
+	const encoderProfiles: [number, string][] = [
+		[2, 'High'],
+		[1, 'Main'],
+		[0, 'Baseline'],
+	]
+	const profilePresets: string[] = []
+	for (const [profile, label] of encoderProfiles) {
+		const id = `encoder_profile_${profile}`
+		profilePresets.push(id)
+		presets[id] = {
+			type: 'simple',
+			name: `Encoder: Profile ${label}`,
+			style: { text: `Profile\\n${label}`, size: '14', color: 0xffffff, bgcolor: 0x000000 },
+			steps: [{ down: [{ actionId: 'encoder_set_profile', options: { encoder: 0, profile } }], up: [] }],
+			feedbacks: [
+				{
+					feedbackId: 'encoder_profile_is',
+					options: { encoder: 0, profile },
+					style: { bgcolor: 0x0000ff, color: 0xffffff },
+				},
+			],
+		}
+	}
+
+	// The three bitrate modes of the device Operation page (select #set_bitrateMode: High, Mid,
+	// Low). Applying one moves the H/M/L LED on the front panel.
+	const encoderBitrateModes: [number, string][] = [
+		[2, 'High'],
+		[1, 'Mid'],
+		[0, 'Low'],
+	]
+	const bitrateModePresets: string[] = []
+	for (const [mode, label] of encoderBitrateModes) {
+		const id = `encoder_bitrate_mode_${mode}`
+		bitrateModePresets.push(id)
+		presets[id] = {
+			type: 'simple',
+			name: `Encoder: Bitrate mode ${label}`,
+			style: { text: `Bitrate mode\\n${label}`, size: '14', color: 0xffffff, bgcolor: 0x000000 },
+			steps: [{ down: [{ actionId: 'encoder_set_bitrate_mode', options: { mode } }], up: [] }],
+			feedbacks: [
+				{
+					feedbackId: 'encoder_bitrate_mode_is',
+					options: { mode },
+					style: { bgcolor: 0x0000ff, color: 0xffffff },
+				},
+			],
+		}
+	}
+
 	presets['pgm_full'] = {
 		type: 'simple',
 		name: 'PGM: Full screen',
@@ -480,6 +539,18 @@ export function UpdatePresets(self: ModuleInstance): void {
 					type: 'simple',
 					name: 'Main encoder bitrate',
 					presets: bitratePresets,
+				},
+				{
+					id: 'bitrate-mode-group',
+					type: 'simple',
+					name: 'Encoder bitrate mode',
+					presets: bitrateModePresets,
+				},
+				{
+					id: 'profile-group',
+					type: 'simple',
+					name: 'Main encoder H.264 profile',
+					presets: profilePresets,
 				},
 			],
 		},

@@ -7,6 +7,37 @@ All notable changes to this project are recorded here. The format follows
 The full text of each release is kept in [`.github/release-notes/`](./.github/release-notes),
 one file per tag, and is what the GitHub release is built from.
 
+## [2.1.0] — 2026-12-15
+
+The bitrate mode (front-panel H/M/L LED) follows the module, with bitrate mode and H.264
+profile presets, feedbacks and actions.
+**44 actions, 13 feedbacks, 30 variables, 46 presets.**
+
+### Added
+
+- **Bitrate mode**: the **Encoder: Set bitrate mode** action (High, Mid, Low), the **Encoder
+  bitrate mode is** feedback and three presets `Bitrate mode / High`, `Mid` and `Low`. A mode
+  is applied with the bitrate the device stores for it, like the « Bitrate mode » menu of the
+  web UI.
+- **H.264 profile presets and feedback**: `Profile / High`, `Main` and `Baseline` on the main
+  encoder, plus the **Encoder H.264 profile is** feedback.
+- **Encoder feedbacks refresh at once**: encoder values are re-read on the next poll after an
+  encoder write and after an operation mode change, without waiting for the periodic refresh.
+
+### Fixed
+
+- **The front-panel H/M/L LED (bitrate mode) now follows a change made from Companion.** The
+  module sends the exact encoder frame of the web UI Operation page: `ColorRange` and
+  `CropX/Y/W/H` are no longer sent, and the record `FileName` is trimmed. **Set video bitrate**
+  also sends the `BitrateMode` that matches the bitrate (High at 6 Mbps and up, Mid from 2.5
+  to 5 Mbps, Low below).
+- **Buttons placed with module 1.x work again**: the old `encoder_bitrate_high`,
+  `encoder_bitrate_medium` and `encoder_bitrate_low` preset ids point to the 8, 4 and
+  1.5 Mbps presets (8192, 4000 and 1500 kbps). The old High preset sent 8000 kbps, a value
+  the device web UI does not offer, which broke its High option.
+- **Bitrate or profile change refused during a recording** is reported with a clear message:
+  device error `-2`, the encoder is busy while a recording is running.
+
 ## [2.0.0] — 2026-12-04
 
 All 15 video bitrates of the device web UI as presets, no more blinking front LED, and the

@@ -42,6 +42,19 @@ const RECORD_RETURN_ERRORS: Record<number, string> = {
 /** Only these commands use the error codes above; other functions may reuse the same numbers. */
 const RECORD_COMMANDS = new Set(['APPS_SET_RECORD_STATUS', 'APPS_SET_RECORD_PROPERTY'])
 
+/**
+ * Failure codes of the encoder property write. Measured on the NVS-33: while a recording is
+ * running, APPS_SET_ENCODER_PROPERTY answers -2 within about a second and keeps the current
+ * values (the device web UI disables the encoder controls in that state for the same reason),
+ * so a bitrate or profile preset pressed during a recording is refused, not silently dropped.
+ */
+const ENCODER_RETURN_ERRORS: Record<number, string> = {
+	[-2]: 'the encoder is busy — a recording is probably running, stop it first',
+}
+
+/** Only this command uses the error codes above. */
+const ENCODER_COMMANDS = new Set(['APPS_SET_ENCODER_PROPERTY'])
+
 /** The NVS-33 HTTP JSON API always uses this realm in the login digest. */
 const LOGIN_REALM = 'myrealm'
 
@@ -302,7 +315,9 @@ export class NvsApi {
 				if (COMMAND_QUIRKS[fn]?.benignReturns?.includes(numeric)) return response
 				const reason = RECORD_COMMANDS.has(fn)
 					? (RECORD_RETURN_ERRORS[numeric] ?? `device error ${numeric}`)
-					: `device error ${numeric}`
+					: ENCODER_COMMANDS.has(fn)
+						? (ENCODER_RETURN_ERRORS[numeric] ?? `device error ${numeric}`)
+						: `device error ${numeric}`
 				throw new NvsError(`${fn} failed: ${reason}`)
 			}
 			return response
@@ -344,37 +359,29 @@ export class NvsApi {
 }
 
 /**
- * Keys of the encoder property group APPS_SET_ENCODER_PROPERTY accepts. The matching read does not
- * return every one of them (VideoSource, AudioSource and BitrateMode are never in the answer), so a
- * group rebuilt from a read only carries the keys the device actually sent back.
+ * Keys the Operation page of the device web UI sends in APPS_SET_ENCODER_PROPERTY (captured on
+ * the device). The firmware is sensitive to the key set: the page never sends ColorRange or the
+ * CropX/Y/W/H group, so they are left out here to keep the frame identical to the web UI. The
+ * matching read does not return VideoSource, AudioSource or BitrateMode; those are added by
+ * readEncoderGroup.
  */
-export const ENCODER_GROUP_KEYS = [
-	'Framerate',
-	'GOP',
-	'BitRate',
-	'Profile',
-	'Level',
-	'Entropy',
-	'Width',
-	'Height',
-	'AudioBitRate',
-	'ColorRange',
-	'CropX',
-	'CropY',
-	'CropW',
-	'CropH',
-	'VideoSource',
-	'AudioSource',
-	'BitrateMode',
-	'ProfileSetting',
-] as const
+export const ENCODER_GROUP_KEYS = ['Framerate', 'GOP', 'BitRate', 'Profile', 'Width', 'Height', 'AudioBitRate'] as const
 
 /**
  * Keys the device web UI sends as strings in APPS_SET_ENCODER_PROPERTY (captured on the Operation
  * page; Width/Height and OperationMode stay numbers). The firmware is sensitive to the key set, so
  * the frame below mirrors those types.
  */
-const ENCODER_STRING_KEYS = ['Framerate', 'GOP', 'BitRate', 'Profile', 'AudioBitRate', 'VideoSource', 'AudioSource', 'BitrateMode']
+const ENCODER_STRING_KEYS = [
+	'Framerate',
+	'GOP',
+	'BitRate',
+	'Profile',
+	'AudioBitRate',
+	'VideoSource',
+	'AudioSource',
+	'BitrateMode',
+]
 
 /**
  * Reads one encoder property group and returns it ready to be written back with `patch` applied,
@@ -457,7 +464,8 @@ export async function saveEncoderStateAndStopLed(api: NvsApi): Promise<void> {
 		const status = asNumber((await api.call('APPS_GET_RECORD_STATUS'))['Status'])
 		if (status !== 1) {
 			const record = await api.call('APPS_GET_RECORD_PROPERTY', { RecordNum: 1 })
-			const fileName = asString(record['FileName'])
+			// The read pads the name with a newline; the web UI sends it trimmed.
+			const fileName = asString(record['FileName']).trim()
 			// Without a file name the web UI only shows an error and saves nothing.
 			if (fileName !== '') {
 				await api.call('APPS_SET_RECORD_PROPERTY', {
